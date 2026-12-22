@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Checks only. Nothing here builds, publishes or deploys the site.
+jobs:
+  checks:
+    name: Site and Python checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: python -m pip install --upgrade pip ruff==0.16.9
+
+      - name: Compile Python
+        run: git ls-files -z '*.py' | xargs -0 python -m compileall -q
+
+      - name: Lint Python (syntax errors and undefined names)
+        run: ruff check --select E9,F63,F7,F82 --output-format github .
+
+      - name: Unit tests (eli-os)
+        run: |
+          for d in eli-os/gateway eli-os/memory eli-os/observability eli-os/orchestration eli-os/protocol; do
+            echo "::group::$d"
+            (cd "$d" && python -m unittest discover -v -p 'test_*.py')
+            echo "::endgroup::"
+          done
+
+      - name: JSON files parse
+        run: |
+          python - <<'PY'
+          import json, pathlib, subprocess
+          files = subprocess.check_output(["git", "ls-files", "*.json"], text=True).split()
+          for f in files:
+              json.loads(pathlib.Path(f).read_text(encoding="utf-8"))
+          print(f"{len(files)} JSON files parse")
+          PY
+
+      - name: Local links in HTML resolve
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+          root = pathlib.Path(".")
+          skip = ("#", "mailto:", "tel:", "http:", "https:", "data:", "javascript:", "//")
+          missing, checked = [], 0
+          for f in subprocess.check_output(["git", "ls-files", "*.html"], text=True).split():
+              page = pathlib.Path(f)
+              html = page.read_text(encoding="utf-8", errors="replace")
+              for attr, ref in re.findall(r'(href|src)="([^"]+)"', html):
+                  if ref.startswith(skip):
+                      continue
+                  path = ref.split("#")[0].split("?")[0]
+                  target = root / path.lstrip("/") if path.startswith("/") else page.parent / path
+                  checked += 1
+                  if not target.exists():
+                      missing.append(f"{f}: {attr}={ref}")
+          print(f"{checked} local links checked")
+          if missing:
+              print("Missing targets:", *missing, sep="\n  ")
+              sys.exit(1)
+          PY
