@@ -126,14 +126,25 @@ class RestoreTests(unittest.TestCase):
 
     def test_a_file_in_use_is_reported_and_nothing_is_lost(self):
         self.backup("old")
-        self.add("new")
+        self.crash()  # these 60 rows are only in the -wal file
         sys.path.insert(0, str(SCRIPT.parent))
         import snapshot
-        with mock.patch.object(snapshot.os, "replace", side_effect=PermissionError(13, "in use")):
-            out = snapshot.restore_state(self.core, self.runtime, force=True)
-        self.assertEqual(out["restored"], [])
-        self.assertIn("close what is using it", out["failed"][0])
-        self.assertEqual(self.rows(), ["old", "new"])
+        in_use = PermissionError(13, "in use")
+        unlink = Path.unlink
+
+        def shm_in_use(path, *args, **kwargs):
+            if path.name.endswith("-shm"):
+                raise in_use
+            return unlink(path, *args, **kwargs)
+
+        for broken in (mock.patch.object(snapshot.os, "replace", side_effect=in_use),
+                       mock.patch.object(snapshot.Path, "unlink", shm_in_use)):
+            with broken:
+                out = snapshot.restore_state(self.core, self.runtime, force=True)
+            self.assertEqual(out["restored"], [])
+            self.assertIn("close what is using it", out["failed"][0])
+            self.assertGreater(Path(f"{self.live}-wal").stat().st_size, 0)
+        self.assertEqual(self.rows(), ["old"] + ["crashed"] * 60)
 
 
 if __name__ == "__main__":

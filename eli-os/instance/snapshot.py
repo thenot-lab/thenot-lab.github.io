@@ -170,9 +170,15 @@ def restore_state(core, runtime, force=False):
                 for f in old:
                     shutil.copy2(f, aside / f.name)
                     result["saved_aside"].append(f"{aside.name}/{f.name}")
+            try:
                 for f in logs:
                     f.unlink()
-            os.replace(tmp, live)
+                os.replace(tmp, live)
+            except OSError:  # the live file is still there, and its newest rows may be in the log
+                for f in logs:
+                    if not f.exists():
+                        shutil.copy2(aside / f.name, f)
+                raise
             result["restored"].append(f"{newest.name} -> {live.name}")
         except OSError as e:  # on Windows, a file another program has open
             result["failed"].append(f"{live.name}: {e.strerror}; close what is using it and try again")
