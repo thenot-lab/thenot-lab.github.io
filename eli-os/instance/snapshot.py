@@ -8,7 +8,7 @@ Hot files (live SQLite, telemetry being appended) never live in the core.
 Usage:
     python3 snapshot.py snapshot [--repo DIR]      # DBs + telemetry + bundle -> core
     python3 snapshot.py restore                    # newest state snapshot -> local runtime
-    python3 snapshot.py handoff --write FILE [--push BRANCH]   # publish a handoff
+    python3 snapshot.py handoff --write FILE       # save a handoff in the core
     python3 snapshot.py handoff --read             # print newest handoff
     python3 snapshot.py status                     # core + runtime inventory
 
@@ -30,6 +30,12 @@ import time
 from pathlib import Path
 
 KEEP_PER_HOST = 5  # snapshots retained per host per kind; OneDrive history backs the rest
+
+# `handoff --push` ran `git add -A` here and pushed every loose file. This repo is a public
+# website, so anything pushed is published. Nothing in this file may stage, commit or push.
+PUSH_REMOVED = """error: nothing was saved or sent: --push is gone, because this repo is public.
+Save the note with `handoff --write FILE`. To reach a cloud session, commit that one file to a
+private repo with plain git."""
 
 
 def onedrive_root():
@@ -157,24 +163,13 @@ def write_manifest(core, extra):
     atomic_publish(tmp, core / "instance.json")
 
 
-def handoff_write(core, src, push_branch=None):
+def handoff_write(core, src):
     text = Path(src).read_text(encoding="utf-8")
     name = f"next_session_handoff_{time.strftime('%Y_%m_%d', time.gmtime())}.md"
     fd, tmp = tempfile.mkstemp(dir=core / "handoffs", suffix=".part")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
     dest = atomic_publish(tmp, core / "handoffs" / name)
-    if push_branch:  # dual-write: cloud sessions can't mount OneDrive, but they can read git
-        repo = Path(__file__).resolve().parents[2]
-        for cmd in (["git", "-C", str(repo), "checkout", "-B", push_branch],
-                    ["git", "-C", str(repo), "add", "-A"],
-                    ["git", "-C", str(repo), "commit", "-m", f"handoff: {name}", "--allow-empty"],
-                    ["git", "-C", str(repo), "push", "-u", "origin", push_branch]):
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                print(f"warn: dual-write step failed: {' '.join(cmd[3:])}: {r.stderr.strip()}",
-                      file=sys.stderr)
-                break
     return dest
 
 
@@ -204,6 +199,8 @@ def main(argv):
         print(__doc__)
         return 1
     cmd = argv[1]
+    if any(a.startswith("--push") for a in argv[1:]):
+        raise SystemExit(PUSH_REMOVED)
     core, runtime = core_dir(), runtime_dir()
 
     if cmd == "snapshot":
@@ -216,9 +213,7 @@ def main(argv):
     elif cmd == "restore":
         print(json.dumps({"restored": restore_state(core, runtime)}, indent=2))
     elif cmd == "handoff" and "--write" in argv:
-        src = argv[argv.index("--write") + 1]
-        branch = argv[argv.index("--push") + 1] if "--push" in argv else None
-        print(handoff_write(core, src, branch))
+        print(handoff_write(core, argv[argv.index("--write") + 1]))
     elif cmd == "handoff" and "--read" in argv:
         print(handoff_read(core).read_text(encoding="utf-8"))
     elif cmd == "status":
