@@ -120,11 +120,30 @@ class AccessTests(unittest.TestCase):
 
     def test_upstream_errors_give_the_code_only(self):
         def refuse(request, timeout=None):
-            detail = f"account detail {'.' * 465} {KEY}".encode()
+            detail = f"account detail {'.' * 436} {KEY}".encode()  # the cut falls inside the key
             raise gateway.urllib.error.HTTPError(request.full_url, 401, "no", {}, io.BytesIO(detail))
         self.assertEqual(self.failing(refuse), "the model API answered HTTP 401")
         self.assertIn("account detail", self.stderr.getvalue())
         self.assertNotIn(KEY[:5], self.stderr.getvalue())
+
+    def test_a_request_id_cannot_forge_or_flood_the_private_log(self):
+        for request_id in (f"{KEY}\r\ngateway: forged\x1b[2J" + "A" * 5000,
+                           "A" * (80 - len(KEY) // 2) + KEY):  # the cut falls inside the key
+            self.stderr = io.StringIO()
+            body = json.dumps({"request_id": request_id, "risk_flags": ["typo"]})
+            self.assertEqual(self.ask("/route", body=body)[0], 200)  # no token
+            log = self.stderr.getvalue()
+            self.assertEqual(len(log.splitlines()), 1, log)
+            self.assertTrue(log.rstrip("\n").isprintable(), repr(log))
+            self.assertLess(len(log), 300)
+            self.assertIn("typo", log)  # the id leaves room for what happened
+            self.assertNotIn(KEY[:5], log)
+
+    def test_a_long_message_is_cut_in_the_private_log(self):
+        body = json.dumps({"request_id": "r", "risk_flags": ["typo" + "A" * 5000]})
+        self.assertEqual(self.ask("/route", body=body)[0], 200)  # no token
+        self.assertIn("typo", self.stderr.getvalue())
+        self.assertEqual(len(self.stderr.getvalue()), 501)  # with the end of the line
 
     def test_an_unwritable_log_does_not_lose_the_answer(self):
         self.stderr = mock.Mock(write=mock.Mock(side_effect=OSError("full")))

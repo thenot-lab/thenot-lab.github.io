@@ -106,6 +106,29 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(perm)
         self.assertEqual(perm[0]["evidence"]["denials"], 3)
 
+    def test_work_forced_up_by_a_flag_is_not_blamed_on_a_default_tier(self):
+        recs = [model_call("haiku", "claude-haiku-4-5", cache_hit=True) for _ in range(20)]
+        recs += [model_call("top", "claude-fable-5", cache_hit=True, escalated=True, trigger="policy")
+                 for _ in range(2)]
+        self.assertEqual(review.generate_suggestions(recs), [])
+        recs.append(model_call("top", "claude-fable-5", cache_hit=True, escalated=True,
+                               trigger="self_reported_confidence"))
+        self.assertEqual([s["evidence"]["trigger"] for s in review.generate_suggestions(recs)],
+                         ["self_reported_confidence"])
+
+    def test_a_high_share_is_never_blamed_on_the_flag_rule(self):
+        recs = [model_call("haiku", "claude-haiku-4-5", cache_hit=True) for _ in range(2)]
+        recs += [dict(model_call("top", "claude-fable-5", cache_hit=True, escalated=True, trigger="policy"),
+                      route_reason="rule:risk_flags:x") for _ in range(5)]
+        [only] = review.generate_suggestions(recs)
+        self.assertIn("exceeds", only["finding"])  # the alert itself stays
+        self.assertIn("comes from flagged work", only["suggested_change"])
+        self.assertNotIn("risk_flags", only["suggested_change"])
+        self.assertEqual(only["evidence"], {"trigger": "policy", "count": 5})
+        recs.append(model_call("top", "claude-fable-5", cache_hit=True))
+        [only] = review.generate_suggestions(recs)
+        self.assertEqual(only["evidence"], {"route_reason": "rule:top", "count": 1})
+
     def test_healthy_telemetry_yields_no_alarms(self):
         # Mostly cheap tiers, all cache hits -> no routing/prompt suggestions.
         recs = [model_call("haiku", "claude-haiku-4-5", cache_hit=True) for _ in range(20)]

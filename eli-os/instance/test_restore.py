@@ -28,7 +28,8 @@ class RestoreTests(unittest.TestCase):
         self.live = self.runtime / "mem.db"
 
     def run_tool(self, *args, ok=True):
-        env = {**os.environ, "ELI_CORE": str(self.core), "ELI_RUNTIME": str(self.runtime)}
+        env = {**os.environ, "ELI_CORE": str(self.core), "ELI_RUNTIME": str(self.runtime),
+               "ELI_MEMORY_DB": str(self.live), "HOME": str(self.runtime), "USERPROFILE": str(self.runtime)}
         r = subprocess.run([sys.executable, str(SCRIPT), *args], env=env, cwd=self.runtime,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
@@ -137,14 +138,57 @@ class RestoreTests(unittest.TestCase):
                 raise in_use
             return unlink(path, *args, **kwargs)
 
-        for broken in (mock.patch.object(snapshot.os, "replace", side_effect=in_use),
-                       mock.patch.object(snapshot.Path, "unlink", shm_in_use)):
-            with broken:
-                out = snapshot.restore_state(self.core, self.runtime, force=True)
+        def fail():
+            out = snapshot.restore_state(self.core, self.runtime, force=True)
             self.assertEqual(out["restored"], [])
             self.assertIn("close what is using it", out["failed"][0])
-            self.assertGreater(Path(f"{self.live}-wal").stat().st_size, 0)
+
+        replace_fails = mock.patch.object(snapshot.os, "replace", side_effect=in_use)
+        with mock.patch.object(snapshot, "_fold_log"):  # the log can't be folded in, so it is put back
+            for broken in (replace_fails, mock.patch.object(snapshot.Path, "unlink", shm_in_use)):
+                with broken:
+                    fail()
+                self.assertGreater(Path(f"{self.live}-wal").stat().st_size, 0)
+        log = Path(f"{self.live}-wal")
+        sound, content = self.live.read_bytes(), log.read_bytes()
+        with replace_fails:
+            for damaged in (b"", b"not a database" * 500):  # and its log is left alone
+                self.live.write_bytes(damaged)
+                fail()
+                self.assertEqual((self.live.read_bytes(), log.read_bytes()), (damaged, content))
+            self.live.write_bytes(sound)
+            fail()
         self.assertEqual(self.rows(), ["old"] + ["crashed"] * 60)
+
+    def test_killed_before_the_swap_the_live_database_is_whole(self):
+        self.backup("old")
+        self.crash()
+        alone = self.runtime / "alone"
+        alone.write_bytes(self.live.read_bytes())
+        self.assertEqual(self.rows(alone), ["old"])  # the other rows are only in the log
+        r = subprocess.run([sys.executable, "-c", (
+            "import os, sys; from pathlib import Path; import snapshot; "
+            "snapshot.os.replace = lambda *a: os._exit(9); "
+            "snapshot.restore_state(Path(sys.argv[1]), Path(sys.argv[2]), force=True)"),
+            str(self.core), str(self.runtime)], cwd=SCRIPT.parent)
+        self.assertEqual(r.returncode, 9)
+        self.assertEqual(self.rows(), ["old"] + ["crashed"] * 60)
+        aside = next(self.runtime.glob("replaced-*")) / "mem.db"
+        self.assertEqual(self.rows(aside), ["old"] + ["crashed"] * 60)
+
+    def test_force_gets_past_a_damaged_database_and_keeps_its_files_as_they_were(self):
+        self.backup("old")
+        self.crash()
+        log = Path(f"{self.live}-wal")
+        content, sound = log.read_bytes(), self.live.read_bytes()
+        for damaged in (b"", b"not a database" * 500, sound[:5000], sound[:100] + b"x" * 8092):
+            with self.subTest(damaged=damaged[:20]):
+                self.live.write_bytes(damaged)
+                log.write_bytes(content)
+                out = self.run_tool("restore", "--force")
+                self.assertEqual(self.rows(), ["old"])
+                aside = {Path(p).name: (self.runtime / p).read_bytes() for p in out["saved_aside"]}
+                self.assertEqual((aside["mem.db"], aside["mem.db-wal"]), (damaged, content))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 {
-  "$schema_note": "Machine-readable routing policy for the Eli OS gateway. Human rationale lives in routing_policy.md. Rules evaluate top-down; first match wins. Model IDs are the current public identifiers — update here (one place) when the lineup changes.",
+  "$schema_note": "Machine-readable routing policy for the Eli OS gateway. Human rationale lives in routing_policy.md. Order: risk_flags rules, then project_overrides, then the other rules top-down; first match wins. Model IDs are the current public identifiers — update here (one place) when the lineup changes.",
   "version": "2.0",
   "tiers": {
     "haiku": {
@@ -30,8 +30,12 @@
     "task_type", "input_length", "user_role", "risk_flags", "interactive",
     "requires_files", "requires_tools", "prior_failures_on_task", "project"
   ],
+  "risk_flag_aliases": {
+    "decision_is_high_impact": "high_impact_decision",
+    "output_is_security_critical": "security_critical_output"
+  },
   "rules": [
-    { "match": { "risk_flags": ["high_impact_decision", "security_critical_output"] }, "route": "top", "note": "policy store can force top-tier review regardless of size" },
+    { "match": { "risk_flags": ["high_impact_decision", "security_critical_output", "action_is_irreversible_and_external"] }, "route": "top", "note": "forces the top tier regardless of size or project; covers every force_top_tier_review_when name in memory/policy_seed.json" },
     { "match": { "task_type": ["architecture_decision", "strategy", "multi_system_tradeoff", "complex_debugging"] }, "route": "top" },
     { "match": { "task_type": ["multi_step_plan", "cowork_session", "code_build", "deep_research", "workflow_execution"] }, "route": "opus" },
     { "match": { "task_type": ["doc_operation", "summarize", "format", "connector_action", "structured_edit"] }, "route": "sonnet" },

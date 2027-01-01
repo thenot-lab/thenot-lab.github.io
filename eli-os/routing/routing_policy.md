@@ -15,6 +15,14 @@ Does the task need more than a quick answer?
         └─ YES → TOP TIER    (complex multi-workflow, deep research, hard reasoning)
 ```
 
+**Risk flags come before the tree.** A request that carries `high_impact_decision`,
+`security_critical_output` or `action_is_irreversible_and_external` goes to the top
+tier, whatever its size or project. The policy store's names for the first two
+(`decision_is_high_impact`, `output_is_security_critical`) are accepted too, through
+`risk_flag_aliases`. Only the tier changes: the project's batch and workflow settings
+still apply. A flag nobody knows changes nothing, but raises an `unknown_risk_flags`
+alert. Order: risk flags → project rule → the other rules → default.
+
 Two standing rules from the tree:
 - **When Opus gets stuck, escalate.** The top tier is primarily an *escalation
   target*, not a default route. Save it for the ~10% of tasks that need it.
@@ -67,7 +75,7 @@ skeleton in prompt form — the two are kept in sync deliberately.
 | Persona small talk, quick Q&A | Haiku | web search on for factual |
 | Summarize/format/operate on a message or doc | Sonnet | connector default |
 | "Plan my week", code help, multi-step asks | Opus | cowork pattern |
-| Anything high-impact (rare in chat) | Top | escalation only |
+| Anything high-impact (rare in chat) | Top | escalation only; a risk flag counts as one (trigger `policy`) |
 | Nightly analytics over conversations | Sonnet **batch** | never interactive |
 
 ### Eli Guardian (scanner)

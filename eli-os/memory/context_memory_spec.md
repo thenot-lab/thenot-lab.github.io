@@ -3,6 +3,10 @@
 Three stores. Shared across tiers so escalation carries full history. Sized for
 single-admin / home-scale (SQLite-first; upgrade only when a limit is real).
 
+The database is `eli_memory.db` in the local runtime folder (`ELI_RUNTIME`), the
+folder `instance/snapshot.py` backs up. `ELI_MEMORY_DB` overrides it. Both must be
+full paths (`~` is allowed).
+
 ## 1. Short-term context store
 
 Conversation state + the current task's working set. Lives for the task's
@@ -68,8 +72,11 @@ policies:
   top_tier_share_target: 0.10
 ```
 
-The router reads this *before* routing: a policy match can force the top tier
-regardless of task size, and a budget breach can force batch/deferral.
+These conditions come first in routing: a request that carries one in `risk_flags`
+goes to the top tier regardless of task size, before any project rule is looked at.
+The gateway takes the names from `routing/model_tree.json`, where `risk_flag_aliases`
+maps the two it spells differently; a gateway test fails if a name here has no match
+there. A budget breach can force batch/deferral.
 
 ## Escalation handoff (why the stores matter)
 

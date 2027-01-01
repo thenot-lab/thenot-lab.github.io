@@ -28,19 +28,31 @@ def generate_suggestions(records, policy_store=None):
     suggestions = []
     target = policy.top_tier_share_target() or 0.10
 
-    # 1. Top-tier share over target -> routing review, naming the driver.
+    # 1. Top-tier share over target -> routing review, naming the driver. Calls with the
+    #    trigger "policy" count in the share but never as the driver: a risk flag forced
+    #    them up on purpose, and advice to loosen that rule would undo it.
     if signals["top_tier_share"] is not None and signals["top_tier_share"] > dashboard.TOP_TIER_ALERT:
-        top_reasons = Counter(r.get("route_reason") for r in calls if r.get("tier") == "top")
-        driver, n = (top_reasons.most_common(1) or [("unknown", 0)])[0]
+        top_calls = [r for r in calls if r.get("tier") == "top"]
+        top_reasons = Counter(r.get("route_reason") for r in top_calls
+                              if r.get("escalation_trigger") != "policy")
+        if top_reasons:
+            driver, n = top_reasons.most_common(1)[0]
+            change = (f"review the rule/override behind '{driver}' in "
+                      f"routing/model_tree.json — it drove {n} top-tier call(s); "
+                      f"consider routing that task type to opus with escalation.")
+            evidence = {"route_reason": driver, "count": n}
+        else:
+            change = (f"no rule to loosen: the share comes from flagged work. All "
+                      f"{len(top_calls)} top-tier call(s) carried a risk flag, which sends "
+                      f"them there on purpose.")
+            evidence = {"trigger": "policy", "count": len(top_calls)}
         suggestions.append({
             "type": "routing", "severity": "high",
             "finding": f"top-tier share {signals['top_tier_share']*100:.1f}% "
                        f"exceeds the {dashboard.TOP_TIER_ALERT*100:.0f}% alert "
                        f"(target {target*100:.0f}%)",
-            "suggested_change": f"review the rule/override behind '{driver}' in "
-                                f"routing/model_tree.json — it drove {n} top-tier call(s); "
-                                f"consider routing that task type to opus with escalation.",
-            "evidence": {"route_reason": driver, "count": n},
+            "suggested_change": change,
+            "evidence": evidence,
         })
 
     # 2. Cache-hit rate below floor -> prompt-stability review.
@@ -56,8 +68,10 @@ def generate_suggestions(records, policy_store=None):
         })
 
     # 3. A dominant escalation trigger -> targeted routing/prompt fix.
-    if signals["escalation_mix"]:
-        trig, n = Counter(signals["escalation_mix"]).most_common(1)[0]
+    #    "policy" is left out: a risk flag forced those, so no default tier is at fault.
+    stalls = {t: n for t, n in signals["escalation_mix"].items() if t != "policy"}
+    if stalls:
+        trig, n = Counter(stalls).most_common(1)[0]
         suggestions.append({
             "type": "routing", "severity": "medium",
             "finding": f"escalations dominated by '{trig}' ({n} occurrence(s))",
