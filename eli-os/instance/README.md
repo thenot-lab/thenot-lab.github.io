@@ -49,8 +49,10 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>.md
 - **`snapshot.py`** (stdlib-only) does every write into the core:
   `snapshot` (DBs + telemetry + repo bundle, with per-host pruning),
   `restore` (newest snapshot → local runtime), `handoff` (write/read
-  handoffs). Run it from a scheduled task, a BRA.Y.AI service hook, or by
-  hand.
+  handoffs). `restore` never replaces a database that is already there. To go
+  back to a snapshot on purpose, stop whatever uses the database and run
+  `restore --force`: the old files are copied to a `replaced-…` folder first.
+  Run `snapshot` from a scheduled task, a BRA.Y.AI service hook, or by hand.
 - **`bootstrap.ps1`** is the survivability proof: on a brand-new Windows
   machine with OneDrive signed in and Python installed, it locates the core
   (`$env:OneDrive`), clones the repo from `repo\eli.bundle` (GitHub is the

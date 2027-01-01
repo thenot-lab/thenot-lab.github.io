@@ -105,21 +105,21 @@ caching are proven before the first real product rides on them.
 ## Status — all phases implemented
 
 Every phase now has a runnable, stdlib-only implementation with an offline
-test suite encoding its acceptance criteria (77 tests total). `eli-os/demo.py`
+test suite encoding its acceptance criteria; CI runs them all. `eli-os/demo.py`
 runs the whole stack end to end without an API key: gateway routing →
 memory + escalation handoff → Guardian scan through the task graph →
 guardrails gate → dashboard + feedback review over the shared telemetry log.
 
 | Phase | Module(s) | Tests |
 |-------|-----------|-------|
-| 1 | `gateway/gateway.py` | 19 |
+| 1 | `gateway/gateway.py` | 29 |
 | 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 13 |
 | 3 | `orchestration/task_graph.py` | 11 |
 | 4 | `protocol/guardian.py` + `playbooks/` | 9 |
 | 5 | `observability/guardrails.py` | 13 |
 | 6 | `observability/dashboard.py`, `observability/review.py` | 12 |
 | 7 | `deploy/` (launcher, BRA.Y.AI entry, systemd unit) | — (smoke: serve → `/healthz` → telemetry) |
-| 8 | `instance/` (snapshot.py, bootstrap.ps1) | — (smoke: snapshot → wipe → restore → handoff) |
+| 8 | `instance/` (snapshot.py, bootstrap.ps1) | 10 (and smoke: snapshot → wipe → restore → handoff) |
 
 The models are called through the Anthropic Messages API (`gateway.call_model`);
 everything else — routing, memory, orchestration, scanning, guardrails,

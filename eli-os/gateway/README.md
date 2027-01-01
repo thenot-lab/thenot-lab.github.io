@@ -23,13 +23,21 @@ python3 gateway.py complete '{"task_type": "chat", "prompt": "hello"}'
 python3 gateway.py serve --port 8484
 curl -s localhost:8484/healthz
 curl -s -X POST localhost:8484/route -d '{"task_type": "architecture_decision"}'
-curl -s -X POST localhost:8484/complete -d '{"task_type": "chat", "prompt": "hi", "dry_run": true}'
+curl -s -X POST localhost:8484/complete -H "Authorization: Bearer $ELI_GATEWAY_TOKEN" \
+  -d '{"task_type": "chat", "prompt": "hi", "dry_run": true}'
 ```
+
+`/complete` spends the API key, so it stays off until `ELI_GATEWAY_TOKEN` is set,
+and then answers only callers that send it. Make one with
+`python3 -c "import secrets; print(secrets.token_urlsafe(32))"` and keep it in the
+same env file as the API key. Requests that name another web page in `Origin`, or
+arrive under any host name but `localhost` or `127.0.0.1`, are refused on every path.
+Error details go to the gateway's own stderr, never to the caller.
 
 ## Tests (offline, no key required)
 
 ```sh
-cd eli-os/gateway && python3 test_gateway.py
+cd eli-os/gateway && python3 -m unittest discover -p 'test_*.py'
 ```
 
 The tests are the Phase 1 acceptance criteria: every project-override and rule
