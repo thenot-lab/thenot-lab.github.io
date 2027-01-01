@@ -7,7 +7,8 @@ Hot files (live SQLite, telemetry being appended) never live in the core.
 
 Usage:
     python3 snapshot.py snapshot [--repo DIR]      # DBs + telemetry + bundle -> core
-    python3 snapshot.py restore                    # newest state snapshot -> local runtime
+    python3 snapshot.py restore [--force]          # newest state snapshot -> local runtime
+                                                   # keeps a live DB; --force copies it aside first
     python3 snapshot.py handoff --write FILE       # save a handoff in the core
     python3 snapshot.py handoff --read             # print newest handoff
     python3 snapshot.py status                     # core + runtime inventory
@@ -133,8 +134,14 @@ def snapshot_repo(core, repo):
     return atomic_publish(tmp, core / "repo" / "eli.bundle").name
 
 
-def restore_state(core, runtime):
-    restored = []
+def restore_state(core, runtime, force=False):
+    """Put the newest snapshot of each database into the runtime folder.
+
+    A database that is already there is kept, because it may be newer. With `force`, it
+    and its -wal and -shm files are copied aside first. Those two must go before the swap:
+    SQLite would replay a leftover log over the restored file and bring the old rows back.
+    """
+    result = {"restored": [], "kept_live": [], "saved_aside": [], "failed": []}
     # group snapshots by db stem: state-<stem>-<host>-<ts>.db ; newest ts wins across hosts
     groups = {}
     for p in (core / "state").glob("state-*.db"):
@@ -143,14 +150,56 @@ def restore_state(core, runtime):
             continue
         db_stem = "-".join(parts[1:-2])
         groups.setdefault(db_stem, []).append(p)
-    for db_stem, snaps in groups.items():
+    for db_stem, snaps in sorted(groups.items()):
+        live = runtime / f"{db_stem}.db"
+        if live.exists() and not force:
+            result["kept_live"].append(live.name)
+            continue
         newest = max(snaps, key=lambda p: p.stem.rsplit("-", 1)[-1])
         fd, tmp = tempfile.mkstemp(dir=runtime, suffix=".part")
         os.close(fd)
-        shutil.copyfile(newest, tmp)
-        os.replace(tmp, runtime / f"{db_stem}.db")
-        restored.append(f"{newest.name} -> {db_stem}.db")
-    return restored
+        try:
+            shutil.copyfile(newest, tmp)
+            if not _is_sound_db(tmp):
+                result["failed"].append(f"{newest.name}: the snapshot is damaged")
+                continue
+            logs = [f for f in (Path(f"{live}{x}") for x in ("-wal", "-shm", "-journal")) if f.exists()]
+            old = ([live] if live.exists() else []) + logs
+            if old:
+                aside = Path(tempfile.mkdtemp(prefix=f"replaced-{stamp()}-", dir=runtime))
+                for f in old:
+                    shutil.copy2(f, aside / f.name)
+                    result["saved_aside"].append(f"{aside.name}/{f.name}")
+            try:
+                for f in logs:
+                    f.unlink()
+                os.replace(tmp, live)
+            except OSError:  # the live file is still there, and its newest rows may be in the log
+                for f in logs:
+                    if not f.exists():
+                        shutil.copy2(aside / f.name, f)
+                raise
+            result["restored"].append(f"{newest.name} -> {live.name}")
+        except OSError as e:  # on Windows, a file another program has open
+            result["failed"].append(f"{live.name}: {e.strerror}; close what is using it and try again")
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    return result
+
+
+def _is_sound_db(path):
+    with open(path, "rb") as f:
+        if f.read(16) != b"SQLite format 3\0":  # SQLite itself calls an empty file "ok"
+            return False
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA ignore_check_constraints=ON")  # judge the file, not its rows
+        return con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        con.close()
 
 
 def write_manifest(core, extra):
@@ -211,7 +260,9 @@ def main(argv):
         write_manifest(core, {"last_snapshot": {"dbs": dbs, "telemetry": tel, "bundle": bundle}})
         print(json.dumps({"dbs": dbs, "telemetry": tel, "bundle": bundle}, indent=2))
     elif cmd == "restore":
-        print(json.dumps({"restored": restore_state(core, runtime)}, indent=2))
+        result = restore_state(core, runtime, force="--force" in argv[2:])
+        print(json.dumps(result, indent=2))
+        return 1 if result["failed"] else 0
     elif cmd == "handoff" and "--write" in argv:
         print(handoff_write(core, argv[argv.index("--write") + 1]))
     elif cmd == "handoff" and "--read" in argv:

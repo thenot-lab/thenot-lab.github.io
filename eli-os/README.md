@@ -63,8 +63,8 @@ a product behavior (Eli Guardian, consulting) and how Eli OS protects itself.
 | `instance/` | 8 | survivable instance: OneDrive-resident durable core (state snapshots, repo bundle, handoffs) + rebuild bootstrap |
 | `demo.py` | — | runs the whole stack end to end, offline (no API key) |
 
-Run the suites: `python3 <dir>/test_*.py` (77 tests). Run the stack:
-`python3 demo.py`.
+Run a suite: `cd <dir> && python3 -m unittest discover -p 'test_*.py'`. Run
+the stack: `python3 demo.py`.
 
 ## Design stance (read before extending)
 

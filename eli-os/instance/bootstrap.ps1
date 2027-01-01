@@ -43,11 +43,12 @@ if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
 }
 Write-Host "repo:    $RepoDir"
 
-# 4. Restore newest state snapshots into the runtime.
+# 4. Restore newest state snapshots into the runtime. A database already there is kept.
 $Snapshot = Join-Path $RepoDir "eli-os\instance\snapshot.py"
 $env:ELI_CORE = $Core
 $env:ELI_RUNTIME = $Runtime
 python $Snapshot restore
+if ($LASTEXITCODE) { Write-Warning "restore is incomplete: see 'failed' above" }
 
 # 5. Wire the gateway to the runtime (hot telemetry stays local; it reaches
 #    the core only via `snapshot.py snapshot`).

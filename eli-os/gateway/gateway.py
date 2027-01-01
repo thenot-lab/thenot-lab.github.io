@@ -26,12 +26,15 @@ Request JSON shape (the variable suffix; see brain-stack/prompts/prompt_reasoner
     }
 
 Env: ANTHROPIC_API_KEY (required for live calls; dry_run works without),
+     ELI_GATEWAY_TOKEN (required by HTTP /complete: callers send it as a Bearer token),
      ELI_TELEMETRY (JSONL path, default ./telemetry.jsonl),
      ELI_MODEL_TREE (policy path, default ../routing/model_tree.json).
 """
 
+import hmac
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -207,13 +210,19 @@ def build_payload(decision, request):
     return payload
 
 
+class CallerError(RuntimeError):
+    """A failure whose text we wrote ourselves, so it is safe to show the caller."""
+
+
 def call_model(decision, request, api_key=None, max_retries=2):
     """POST /v1/messages via stdlib urllib, with retry on 429/5xx."""
     if request.get("dry_run"):
         return {"dry_run": True, "payload": build_payload(decision, request)}
-    api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+    api_key = (api_key or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
     if not api_key:
-        raise RuntimeError("ANTHROPIC_API_KEY not set (use dry_run for offline routing)")
+        raise CallerError("ANTHROPIC_API_KEY not set (use dry_run for offline routing)")
+    if not (api_key.isascii() and api_key.isprintable()):
+        raise CallerError("ANTHROPIC_API_KEY holds a character that can't be in a key")
     payload = build_payload(decision, request)
     headers = {"Content-Type": "application/json", "x-api-key": api_key,
                "anthropic-version": API_VERSION}
@@ -227,8 +236,8 @@ def call_model(decision, request, api_key=None, max_retries=2):
             with urllib.request.urlopen(req, timeout=600) as resp:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")
-            last_err = RuntimeError(f"HTTP {e.code}: {detail[:500]}")
+            _log_private(decision, f"HTTP {e.code}: {e.read().decode(errors='replace')}")
+            last_err = CallerError(f"the model API answered HTTP {e.code}")
             if e.code not in RETRYABLE or attempt == max_retries:
                 raise last_err from e
             time.sleep(_retry_after(e.headers.get("retry-after"), attempt))
@@ -359,6 +368,18 @@ def top_tier_share(path=None):
     return share
 
 
+def _log_private(decision, text):
+    """Details for whoever runs the gateway (stderr). Never sent to a caller."""
+    key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+    if key:
+        text = text.replace(key, "[key]")  # before the cut, which could leave half a key
+    try:
+        if sys.stderr:
+            print(f"gateway: {decision['request_id']}: {text[:500]}", file=sys.stderr)
+    except OSError:
+        pass  # a full log must not lose the answer or its telemetry
+
+
 def complete(request, policy):
     """Route → call model → write telemetry. Returns (decision, response).
 
@@ -374,10 +395,18 @@ def complete(request, policy):
         response = call_model(decision, request)
     except Exception as e:  # noqa: BLE001 — any failure is logged as outcome=failed
         outcome = "failed"
-        response = {"error": str(e)}
+        if isinstance(e, CallerError):
+            response = {"error": str(e)}
+        else:  # library errors can quote what they were given, the API key included
+            _log_private(decision, repr(e))
+            response = {"error": "model call failed; the gateway's own log has the details"}
     latency_ms = int((time.monotonic() - start) * 1000)
     write_telemetry(model_call_record(decision, request, response, latency_ms, outcome))
     return decision, response
+
+
+LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1)(?::\d+)?", re.I)
+LOCAL_ORIGIN = re.compile(r"https?://(?:localhost|127\.0\.0\.1)(?::\d+)?", re.I)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -391,7 +420,34 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _refused(self, needs_token=False):
+        """Answer and return True if this request may not go on.
+
+        Loopback keeps other machines out, not web pages or other programs here. A page
+        always sends Origin on a POST, and Host names the site it was loaded from.
+        """
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+        if host is not None and not LOCAL_HOST.fullmatch(host):
+            self._reply(403, {"error": "unknown Host"})
+        elif origin is not None and not LOCAL_ORIGIN.fullmatch(origin):
+            self._reply(403, {"error": "requests from other sites are refused"})
+        elif needs_token:
+            token = (os.environ.get("ELI_GATEWAY_TOKEN") or "").strip()
+            sent = self.headers.get("Authorization", "")
+            if not token:
+                self._reply(503, {"error": "set ELI_GATEWAY_TOKEN to turn /complete on"})
+            elif not hmac.compare_digest(sent.encode(), f"Bearer {token}".encode()):
+                self._reply(401, {"error": "missing or wrong token"})
+            else:
+                return False
+        else:
+            return False
+        return True
+
     def do_GET(self):
+        if self._refused():
+            return
         if self.path == "/healthz":
             self._reply(200, {"ok": True, "policy_version": self.policy.get("version"),
                               "top_tier_share": top_tier_share()})
@@ -401,14 +457,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0:
+                raise ValueError("negative")
         except ValueError:
             self._reply(400, {"error": "invalid Content-Length"})
             return
         if length > MAX_BODY_BYTES:
             self._reply(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"})
             return
+        body = self.rfile.read(length)  # read first, or the client may miss the refusal
+        if self._refused(needs_token=self.path == "/complete"):
+            return
         try:
-            request = json.loads(self.rfile.read(length) or b"{}")
+            request = json.loads(body or b"{}")
         except json.JSONDecodeError:
             self._reply(400, {"error": "invalid JSON"})
             return

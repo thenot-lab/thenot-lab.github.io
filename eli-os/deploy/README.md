@@ -20,6 +20,7 @@ Set via the launcher / unit — never committed (`.gitignore` guards `.env`):
 | Var | Purpose | Default |
 |-----|---------|---------|
 | `ANTHROPIC_API_KEY` | Messages API auth (only needed for `/complete`) | — |
+| `ELI_GATEWAY_TOKEN` | callers of `/complete` must send it; unset means `/complete` is off | — |
 | `ELI_MODEL_TREE` | routing policy JSON | `../routing/model_tree.json` |
 | `ELI_TELEMETRY` | JSONL log of record (dashboard + review read this) | `./telemetry.jsonl` |
 
@@ -27,7 +28,8 @@ Set via the launcher / unit — never committed (`.gitignore` guards `.env`):
 
 1. **Launcher.** `ELI_OS_GATEWAY.bat` follows the `BRAYAI.bat` convention:
    loads `BrightValley\eli\.env`, points `ELI_TELEMETRY` at
-   `brayai\logs\eli_os_telemetry.jsonl`, and serves on 8484. Run it directly
+   `brayai\logs\eli_os_telemetry.jsonl`, and serves on 8484. Put
+   `ELI_GATEWAY_TOKEN` in that `.env` if anything uses `/complete`. Run it directly
    to smoke-test before registering.
 2. **Register the service.** Add the `brayai_service.json` entry to
    `brayai/config.json` (adapt key names to the installed schema), and add
@@ -55,7 +57,7 @@ or the 8001–8004 service_control range.
 sudo cp eli-os-gateway.service /etc/systemd/system/
 # edit WorkingDirectory to where this repo is cloned
 sudo install -d -m 700 /etc/eli-os
-printf 'ANTHROPIC_API_KEY=%s\n' "$KEY" | sudo tee /etc/eli-os/gateway.env >/dev/null
+printf 'ANTHROPIC_API_KEY=%s\nELI_GATEWAY_TOKEN=%s\n' "$KEY" "$TOKEN" | sudo tee /etc/eli-os/gateway.env >/dev/null
 sudo chmod 600 /etc/eli-os/gateway.env
 sudo systemctl daemon-reload && sudo systemctl enable --now eli-os-gateway
 curl -s http://127.0.0.1:8484/healthz
