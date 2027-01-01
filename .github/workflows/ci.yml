@@ -31,7 +31,7 @@ jobs:
 
       - name: Unit tests (eli-os)
         run: |
-          for d in eli-os/gateway eli-os/memory eli-os/observability eli-os/orchestration eli-os/protocol; do
+          for d in eli-os/gateway eli-os/instance eli-os/memory eli-os/observability eli-os/orchestration eli-os/protocol; do
             echo "::group::$d"
             (cd "$d" && python -m unittest discover -v -p 'test_*.py')
             echo "::endgroup::"

@@ -43,7 +43,7 @@ The design splits the instance into two halves:
 ```text
 snapshot.py snapshot   local runtime ──VACUUM INTO / bundle / rename──▶ OneDrive core
 bootstrap.ps1          OneDrive core ──unbundle / restore newest ─────▶ fresh machine
-snapshot.py handoff    writes handoffs\next_session_handoff_<date>.md (+ git dual-write)
+snapshot.py handoff    writes handoffs\next_session_handoff_<date>.md
 ```
 
 - **`snapshot.py`** (stdlib-only) does every write into the core:
@@ -62,10 +62,14 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>.md (+ git dua
 
 A session handoff written only to `C:\Users\<user>\.claude\projects\...` is
 invisible to every other machine and every cloud session — it dies with the
-box. Written to `handoffs\` in the core it syncs to every machine; and
-because cloud containers can't mount OneDrive, `snapshot.py handoff --push`
-**dual-writes** the same file to a git branch, which cloud sessions *can*
-read. Durable on both transports; either one alone survives.
+box. Written to `handoffs\` in the core it syncs to every machine. Cloud
+containers can't mount OneDrive, so for those commit that one file to a
+**private** repo with plain git.
+
+**Never push a handoff from or to this repo: it is a public website.** The old
+`handoff --push` staged every loose file here and pushed it, so it was taken out
+on 2027-01-01 and now refuses. Copies of `snapshot.py` from before that date
+still do it. Update them before running any `handoff` command.
 
 ## Acceptance (survivability check)
 

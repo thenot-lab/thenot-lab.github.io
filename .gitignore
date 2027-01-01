@@ -17,3 +17,12 @@ desktop.ini
 __pycache__/
 *.pyc
 telemetry.jsonl
+
+# Local data: this repo is public
+*.db
+*.db-*
+*.sqlite*
+*.bundle
+*.part
+next_session_handoff_*.md
+telemetry-*.jsonl

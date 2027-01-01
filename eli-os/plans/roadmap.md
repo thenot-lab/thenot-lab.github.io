@@ -83,8 +83,8 @@ single admin, one box, zero/low dependency.
   telemetry copies, a git bundle of the repo, session handoffs) and a
   disposable **local runtime**; `snapshot.py` does every core write,
   `bootstrap.ps1` rebuilds a working gateway on a fresh machine from the
-  synced folder alone. Handoffs dual-write to a git branch so cloud
-  sessions (which cannot mount OneDrive) still read them.
+  synced folder alone. Cloud sessions (which cannot mount OneDrive)
+  read handoffs from a private repo; never push one to this public one.
 - **Acceptance:** wipe test (fresh machine → bootstrap → `/healthz` + last
   snapshot's data present); conflict test (two hosts, same minute → two
   files, no `-conflict` copies); handoff round-trip byte-identical.
