@@ -216,6 +216,23 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.snapshot()
         self.assertEqual(len(self.saved("state")), 2)
 
+    def test_rows_removed_while_the_copy_is_made_do_not_let_an_empty_one_in(self):
+        self.remember("worth keeping")
+        good = self.snapshot()[0]["dbs"]
+        code = ("import sqlite3; from pathlib import Path; real = sqlite3.connect\n"
+                "class C(sqlite3.Connection):\n"
+                "    def execute(self, sql, *a):\n"
+                "        if sql.startswith('VACUUM'):\n"
+                "            c = real(db); c.execute('DELETE FROM long_term'); c.commit(); c.close()\n"
+                "        return super().execute(sql, *a)\n"
+                "import sys, snapshot; db = Path(sys.argv[2])\n"
+                "sqlite3.connect = lambda p, **k: real(p, factory=C, **k)\n"
+                "saved, skipped = snapshot.snapshot_dbs(Path(sys.argv[1]), db.parent, db)\n"
+                "assert not saved and 'is empty' in skipped[db], (saved, skipped)")
+        r = self.python("instance", code, str(self.core), str(self.db))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved("state"), good)
+
     def test_an_empty_database_is_held_against_the_newest_backup_of_any_machine(self):
         self.lose()
         self.host = "zeta"

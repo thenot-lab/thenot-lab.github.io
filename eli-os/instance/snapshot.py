@@ -23,6 +23,7 @@ Paths (all overridable by env):
     The last two must be full paths; ~ is allowed.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -164,23 +165,25 @@ def _has_rows(con):
                for (n,) in tables)
 
 
-def _emptied(con, core, db):
-    """True when this database has no rows left and the backup `restore` would take has some, or
+def _file_has_rows(path):
+    con = sqlite3.connect(path)
+    try:
+        return _has_rows(con)
+    finally:
+        con.close()
+
+
+def _emptied(new_copy, core, db):
+    """True when the new copy of this database has no rows and the backup `restore` would take has some, or
     can't be read: it was replaced, and its copy would stand in for the real one."""
     older = backups(core).get(db.stem)
-    if not older or _has_rows(con):
+    if not older or _file_has_rows(new_copy):
         return False
     try:  # on a copy, because SQLite may leave files beside what it opens
         with tempfile.TemporaryDirectory(prefix="check-", dir=db.parent) as tmp:
             copy = Path(tmp) / "newest.db"
             shutil.copyfile(older[-1], copy)
-            if not _is_sound_db(copy):
-                return True
-            last = sqlite3.connect(copy)
-            try:
-                return _has_rows(last)
-            finally:
-                last.close()
+            return not _is_sound_db(copy) or _file_has_rows(copy)
     except (OSError, sqlite3.Error):
         return True
 
@@ -201,13 +204,14 @@ def snapshot_dbs(core, runtime, memory_db):
                     skipped[db] = ("has no tables, so it was not backed up. If it should hold data, "
                                    "move it away and run `restore`")
                     continue
-                if db.resolve() == memory_db.resolve() and _emptied(con, core, db):
+                con.execute("VACUUM INTO ?", (str(tmp),))
+                # the copy is what counts: the last row may have gone since the live one was read
+                if db.resolve() == memory_db.resolve() and _emptied(tmp, core, db):
                     skipped[db] = ("is empty and its newest backup isn't, or that one can't be read, so it "
                                    "was not backed up. To get the data back, move it away and run "
                                    "`restore`. If it was emptied on purpose, move its older backups, from "
                                    "every machine, out of the state folder")
                     continue
-                con.execute("VACUUM INTO ?", (str(tmp),))
             finally:
                 con.close()
             saved[db] = atomic_publish(
@@ -298,17 +302,21 @@ def restore_state(core, runtime, force=False):
 
 
 def _fold_log(live):
-    """Try to put what is only in the -wal file into the database. Damage must not stop a restore."""
+    """Put what is only in the -wal file into the database. Damage must not stop a restore, but a
+    program that still uses the database must: its log can't be folded in, and is about to go."""
+    busy = False
     try:
-        if not _has_db_header(live):  # SQLite would delete the log of an empty file
+        if not live.exists() or not _has_db_header(live):  # SQLite would delete an empty file's log
             return
         con = sqlite3.connect(live)
         try:
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            busy = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]  # it doesn't raise
         finally:
             con.close()
-    except (OSError, sqlite3.Error):
-        pass
+    except sqlite3.Error as e:
+        busy = "locked" in str(e)
+    if busy:
+        raise OSError(errno.EBUSY, "another program is using it, so nothing was changed")
 
 
 def _has_db_header(path):

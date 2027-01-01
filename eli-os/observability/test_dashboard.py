@@ -123,6 +123,9 @@ class ReviewTests(unittest.TestCase):
         [only] = review.generate_suggestions(recs)
         self.assertIn("exceeds", only["finding"])  # the alert itself stays
         self.assertIn("comes from flagged work", only["suggested_change"])
+        older = [{**r, "escalated": False, "escalation_trigger": None} for r in recs]
+        [only] = review.generate_suggestions(older)  # as logged before the trigger existed
+        self.assertIn("comes from flagged work", only["suggested_change"])
         self.assertNotIn("risk_flags", only["suggested_change"])
         self.assertEqual(only["evidence"], {"trigger": "policy", "count": 5})
         recs.append(model_call("top", "claude-fable-5", cache_hit=True))

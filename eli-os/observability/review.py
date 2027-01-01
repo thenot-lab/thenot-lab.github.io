@@ -30,11 +30,13 @@ def generate_suggestions(records, policy_store=None):
 
     # 1. Top-tier share over target -> routing review, naming the driver. Calls with the
     #    trigger "policy" count in the share but never as the driver: a risk flag forced
-    #    them up on purpose, and advice to loosen that rule would undo it.
+    #    them up on purpose, and advice to loosen that rule would undo it. Older records
+    #    have no trigger for it, only the rule's name.
     if signals["top_tier_share"] is not None and signals["top_tier_share"] > dashboard.TOP_TIER_ALERT:
         top_calls = [r for r in calls if r.get("tier") == "top"]
         top_reasons = Counter(r.get("route_reason") for r in top_calls
-                              if r.get("escalation_trigger") != "policy")
+                              if r.get("escalation_trigger") != "policy"
+                              and not str(r.get("route_reason")).startswith("rule:risk_flags"))
         if top_reasons:
             driver, n = top_reasons.most_common(1)[0]
             change = (f"review the rule/override behind '{driver}' in "

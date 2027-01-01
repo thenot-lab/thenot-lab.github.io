@@ -160,6 +160,24 @@ class RestoreTests(unittest.TestCase):
             fail()
         self.assertEqual(self.rows(), ["old"] + ["crashed"] * 60)
 
+    def test_a_program_still_reading_stops_a_forced_restore(self):
+        self.backup("old")
+        self.add("a")
+        reader = sqlite3.connect(self.live)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM t").fetchall()  # holds on to what the log had so far
+        self.add("only in the log")
+        sys.path.insert(0, str(SCRIPT.parent))
+        import snapshot
+        connect = sqlite3.connect
+        with mock.patch.object(snapshot.sqlite3, "connect", lambda *a: connect(*a, timeout=0)):
+            out = snapshot.restore_state(self.core, self.runtime, force=True)
+        self.assertEqual(out["restored"], [])
+        self.assertIn("another program is using it, so nothing was changed", out["failed"][0])
+        self.assertGreater(Path(f"{self.live}-wal").stat().st_size, 0)
+        self.assertEqual(self.rows(), ["old", "a", "only in the log"])
+
     def test_killed_before_the_swap_the_live_database_is_whole(self):
         self.backup("old")
         self.crash()

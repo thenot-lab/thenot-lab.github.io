@@ -404,7 +404,7 @@ def _log_private(decision, text):
     key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
     if key:  # before any cut, which could leave half a key
         request_id, text = request_id.replace(key, "[key]"), text.replace(key, "[key]")
-    line = f"gateway: {request_id[:80]!r}: {text}"
+    line = f"gateway: {repr(request_id[:80])[:100]}: {text}"  # repr can make one character ten
     try:
         if sys.stderr:
             print(line[:500], file=sys.stderr)

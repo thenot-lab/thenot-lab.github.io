@@ -128,7 +128,8 @@ class AccessTests(unittest.TestCase):
 
     def test_a_request_id_cannot_forge_or_flood_the_private_log(self):
         for request_id in (f"{KEY}\r\ngateway: forged\x1b[2J" + "A" * 5000,
-                           "A" * (80 - len(KEY) // 2) + KEY):  # the cut falls inside the key
+                           "A" * (80 - len(KEY) // 2) + KEY,  # the cut falls inside the key
+                           "\U000e0001" * 80):  # each is ten characters once escaped
             self.stderr = io.StringIO()
             body = json.dumps({"request_id": request_id, "risk_flags": ["typo"]})
             self.assertEqual(self.ask("/route", body=body)[0], 200)  # no token
