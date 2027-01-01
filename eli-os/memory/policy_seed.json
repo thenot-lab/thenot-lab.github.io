@@ -5,12 +5,14 @@
     "admin": {
       "role": "owner",
       "permissions": ["all_tools", "irreversible_actions_with_gate"],
+      "preauthorized_actions": [],
       "tone": "direct",
       "risk_threshold": "high"
     },
     "service_guardian": {
       "role": "service",
       "permissions": ["read_tools", "data_fetchers"],
+      "preauthorized_actions": [],
       "tone": "direct",
       "risk_threshold": "low"
     }
@@ -29,6 +31,7 @@
         "site_devtools": 250000
       }
     },
-    "top_tier_share_target": 0.10
+    "top_tier_share_target": 0.10,
+    "content_denylist": []
   }
 }

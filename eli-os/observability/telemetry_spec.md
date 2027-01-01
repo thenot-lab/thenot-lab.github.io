@@ -21,13 +21,14 @@ One record per model call (node), appended to a JSONL log.
   "escalated": false,
   "escalation_trigger": "null | self_reported_confidence | iterations_without_convergence | conflicting_outputs_across_runs | constraint_conflict_detected | policy",
   "tools_used": ["web_search", "drive", "data_fetcher:access_logs", "..."],
-  "tokens": { "in": 0, "out": 0, "cached": 0 },
+  "tokens": { "in": 0, "out": 0, "cached": 0, "cache_written": 0 },
   "cache_hit": true,
   "batch": false,
+  "batch_requested": false,
   "latency_ms": 0,
   "cost_usd": 0.0,
   "confidence": 0.0,
-  "guardrail_flags": ["none | injection_suspected | irreversible_gate | rbac_denied | content_filter"],
+  "guardrail_flags": ["none | not_checked | injection_suspected | irreversible_gate | rbac_denied | content_filter"],
   "outcome": "ok | retried | failed"
 }
 ```
@@ -38,6 +39,17 @@ populated only when a model self-reports it. Producers emit a number once it's
 available and `null` until then; aggregators must **skip nulls, not coerce
 them to 0.0** (a coerced zero would understate cost and drag confidence
 averages down).
+
+`tokens.in` is the input that had nothing to do with the cache, as the API counts it.
+Input read from the cache is `cached`, and input written to it is `cache_written`
+(older records don't have it). The dashboard prices them at 1, 0.1 and 1.25 times the
+model's input rate. A count the API didn't give is 0.
+
+`guardrail_flags` says what was really checked. `none` means the content filter and
+the injection screen ran and found nothing; `not_checked` means they didn't run. The
+filter looks for the patterns you set in the policy store's `content_denylist`, a list
+of strings. `batch` is how the call was sent and `batch_requested`
+what routing asked for. Until the Batch API path is built, `batch` is always false.
 
 `escalation_trigger` values are the **canonical signal names from
 `routing/model_tree.json#escalation`** — telemetry producers and dashboards
@@ -57,16 +69,19 @@ get their own record type in the same JSONL stream:
   "request_id": "string",
   "session_id": "string",
   "principal": "user/service identity from the profile store",
-  "kind": "rbac_denial | content_filter | injection_flag | confirmation_pause | confirmation_result | action_execution",
-  "action": "tool + operation (e.g. deploy_hook:trigger, drive:delete)",
+  "kind": "rbac_denial | content_filter | injection_screen | injection_flag | guardrails_not_run | budget_ceiling | max_tokens | confirmation_pause | confirmation_result | action_execution",
+  "action": "tool + operation (e.g. deploy_hook:trigger, drive:delete), screen:<where>, or model_call:<project>",
   "reversibility": "reversible | irreversible | n/a",
-  "decision": "allowed | denied | paused | confirmed | aborted",
+  "decision": "allowed | denied | paused | confirmed | aborted | clean | flagged",
   "result": "ok | failed | n/a"
 }
 ```
 
 Every gate outcome and every action-tool execution writes one — including
-denials and pauses where no model was ever called.
+denials and pauses where no model was ever called. One exception keeps the log
+short: a clean check around a model call is that call's `none` flag and gets no
+gate record of its own. A request that is refused before the call has a gate record
+and no `model_call` record, because no call was made.
 
 ## Dashboards / signals to watch
 
@@ -84,17 +99,48 @@ denials and pauses where no model was ever called.
 Every request passes these before and after the model call:
 
 1. **RBAC** — the profile/policy store authorizes the user for the tools/actions
-   requested; deny → `rbac_denied`.
-2. **Content filter** — input and output screened per policy.
+   requested; deny → `rbac_denied`. A tool that isn't in the gate's own table
+   (`TOOL_CONFIG`) is denied for everyone. An operation (`read:delete`) that has no
+   line of its own there counts as irreversible, whatever the tool does without it.
+2. **Content filter** — input and output screened per policy (`content_denylist`).
+   A denied input is not sent. A denied answer is withheld, and its cost is logged.
 3. **Prompt-injection screen** — tool/connector/web output is untrusted
    (Eli Protocol self-defense); suspicious content is flagged and may not
-   trigger an action tool without the gate below.
+   trigger an action tool without the gate below. The gate remembers the ids of the
+   requests it flagged (the newest 10,000, until the program restarts) and pauses
+   every action of such a request. A separate program that holds the tools must pass the
+   gateway's `injection_suspected` on as `triggered_by_flagged` in each action of that
+   request, because its gate has a memory of its own. The gateway screens the whole
+   input and the answer. It still sends flagged text, because no tool goes with the
+   call, and says so in the decision's `alerts`. The screen is a hint; the action gate
+   is the control.
 4. **Irreversible-action gate** — any tool tagged `irreversible` (deploy,
    delete, external send, credential use) pauses for confirmation with the
    blast radius stated (`brain-stack/CLAUDE.global.md#safety`). No exceptions
-   for automated flows unless the policy store pre-authorizes that exact action.
+   for automated flows unless the policy store pre-authorizes that exact action
+   (tool and operation) for that user, in `preauthorized_actions`. What the action
+   says about itself (`reversibility`, `preauthorized`) never removes a pause. A
+   `reversibility` other than `reversible` adds one.
 5. **High-impact review** — policy-flagged outputs get a top-tier review pass
-   before reaching the user.
+   before reaching the user. *(Not built. A risk flag sends the work itself to the
+   top tier.)*
+
+The gateway's `complete()` runs 2 and 3. 1 and 4 are `check_action()` in
+`guardrails.py`, for the program that holds the tools. If the checks can't run
+before a call (a missing policy store, say), nothing is sent and the caller is told.
+
+**Daily token ceiling.** Before a paid call the gateway adds up the project's tokens
+(`in` + `out` + `cached` + `cache_written`) in this log since 00:00 UTC, and refuses once
+the ceiling is reached. Cached input counts in full, whatever its price. The
+call that crosses it goes through, and so do calls already under way. If the log
+can't be read, a project with a ceiling is refused with an error that says why, since
+a limit nobody can check is no limit; a project without one goes on. A project whose
+ceiling is not a number is refused too, and so is every named project if the budgets
+can't be read. No log yet counts as zero.
+
+If a record can't be written after a call, the caller still gets the answer, the
+gateway says so on stderr, and the call's tokens count toward the ceiling until the
+gateway restarts.
 
 Gate outcomes tied to a model call also land in that call's `guardrail_flags`;
 outcomes outside a model call (denied requests, standalone action executions)

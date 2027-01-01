@@ -13,7 +13,9 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "gateway"))
 sys.path.insert(0, str(HERE.parent / "memory"))
+import gateway  # noqa: E402  (call_tokens, so the review counts as the gateway does)
 import memory  # noqa: E402
 
 import dashboard  # noqa: E402
@@ -83,22 +85,25 @@ def generate_suggestions(records, policy_store=None):
             "evidence": {"trigger": trig, "count": n},
         })
 
-    # 4. Project over daily budget -> batch suggestion. Tally tokens per project
-    #    in one pass rather than rescanning all calls once per project.
-    tokens_by_project = defaultdict(int)
+    # 4. Project at its daily budget -> suggestion to spread the work, naming its worst
+    #    day. Tally tokens per project and UTC day in one pass.
+    tokens_by_project = defaultdict(Counter)
     for r in calls:
-        tok = r.get("tokens", {})
-        tokens_by_project[r.get("project")] += tok.get("in", 0) + tok.get("out", 0)
-    for project, proj_tokens in tokens_by_project.items():
+        tokens_by_project[r.get("project")][(r.get("ts") or "")[:10]] += gateway.call_tokens(r)
+    for project, by_day in tokens_by_project.items():
         ceiling = policy.daily_ceiling(project)
-        if ceiling and proj_tokens > ceiling:
+        day, most = by_day.most_common(1)[0]
+        if ceiling is not None and most >= ceiling:
+            days = sum(n >= ceiling for n in by_day.values())
             suggestions.append({
                 "type": "budget", "severity": "high",
-                "finding": f"project '{project}' used {proj_tokens} tokens, over its "
-                           f"{ceiling} daily ceiling",
-                "suggested_change": f"move '{project}' bulk/non-interactive work to the "
-                                    f"Batch API; defer non-essential calls.",
-                "evidence": {"project": project, "tokens": proj_tokens, "ceiling": ceiling},
+                "finding": f"project '{project}' reached its {ceiling} daily token ceiling "
+                           f"on {days} day(s); the most was {most} on {day}",
+                "suggested_change": f"defer or spread out '{project}' bulk/non-interactive "
+                                    f"work, or raise the ceiling on purpose: the gateway "
+                                    f"refuses the project's calls for the rest of such a day.",
+                "evidence": {"project": project, "day": day, "tokens": most,
+                             "ceiling": ceiling, "days": days},
             })
 
     # 5. Repeated RBAC denials for a principal -> permission review.

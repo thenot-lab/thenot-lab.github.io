@@ -21,7 +21,8 @@ tier, whatever its size or project. The policy store's names for the first two
 (`decision_is_high_impact`, `output_is_security_critical`) are accepted too, through
 `risk_flag_aliases`. Only the tier changes: the project's batch and workflow settings
 still apply. A flag nobody knows changes nothing, but raises an `unknown_risk_flags`
-alert. Order: risk flags → project rule → the other rules → default.
+alert, and a project that no table lists raises an `unknown_project` alert.
+Order: risk flags → project rule → the other rules → default.
 
 Two standing rules from the tree:
 - **When Opus gets stuck, escalate.** The top tier is primarily an *escalation
@@ -68,6 +69,9 @@ skeleton in prompt form — the two are kept in sync deliberately.
 
 ## Per-project routing
 
+**Batch** below is what the work should use. The gateway has no Batch API path yet, so it
+sends these jobs as ordinary full-price calls and logs `batch_requested`.
+
 ### CompanionBot (Telegram)
 
 | Task | Tier | Notes |
@@ -75,7 +79,7 @@ skeleton in prompt form — the two are kept in sync deliberately.
 | Persona small talk, quick Q&A | Haiku | web search on for factual |
 | Summarize/format/operate on a message or doc | Sonnet | connector default |
 | "Plan my week", code help, multi-step asks | Opus | cowork pattern |
-| Anything high-impact (rare in chat) | Top | escalation only; a risk flag counts as one (trigger `policy`) |
+| Anything high-impact (rare in chat) | Top | escalation only, enforced: a fired escalation signal or a risk flag (trigger `policy`); anything else goes to Opus |
 | Nightly analytics over conversations | Sonnet **batch** | never interactive |
 
 ### Eli Guardian (scanner)

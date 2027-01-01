@@ -5,23 +5,27 @@
     "haiku": {
       "model": "claude-haiku-4-5",
       "role": "lightweight token-saver",
+      "max_tokens_cap": 16000,
       "use_for": "quick answers, chat without files, triage, micro-interactions",
       "web_search": "on by default for factual chat"
     },
     "sonnet": {
       "model": "claude-sonnet-5",
       "role": "everyday model",
+      "max_tokens_cap": 32000,
       "use_for": "simple structured tasks, doc/file/message operations, connector work, summaries"
     },
     "opus": {
       "model": "claude-opus-4-8",
       "role": "deep work model",
+      "max_tokens_cap": 32000,
       "use_for": "multi-step plans, cowork sessions, code, artifact building",
       "effort": "high"
     },
     "top": {
       "model": "claude-fable-5",
       "role": "hardest reasoning; reached mostly via escalation",
+      "max_tokens_cap": 32000,
       "use_for": "multi-constraint decisions, architecture, strategy, contested findings, end-to-end multi-workflow runs",
       "budget_note": "target <=10% of requests; costs more tokens"
     }
@@ -91,7 +95,8 @@
   "budget_guards": {
     "top_tier_request_share_target": 0.10,
     "alert_when_share_exceeds": 0.15,
-    "per_project_daily_token_ceiling": "set in profile/policy store",
+    "per_project_daily_token_ceiling": "set in profile/policy store; the gateway refuses a project that has reached it (UTC day)",
+    "batch_note": "wanted, not built: the gateway marks these jobs batch_requested and sends them as ordinary full-price calls",
     "batch_required_for": ["bulk_repo_scan", "analytics_batch", "any non-interactive job > 20 requests"],
     "cache_required_for": "all brain-stack workflow runs (stable prefix per cache_key_schema)"
   }
