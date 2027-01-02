@@ -528,25 +528,68 @@ def fingerprints(mark):
         return None
 
 
+def bundle_damage(bundle):
+    """Why a bundle isn't whole, or None. It needs no sum and no git, so a new machine can tell too: a bundle
+    is a list of branches in text, and then a pack, which ends in a checksum of its own."""
+    cut = "the list of branches at its start is cut short or damaged"
+    with open(bundle, "rb") as f:
+        if not re.fullmatch(rb"# v[23] git bundle\n", f.readline(100)):
+            return "it doesn't start as a bundle does"
+        kind, branches = "sha1", 0
+        while (line := f.readline(70_000)) != b"\n":
+            if line == b"@object-format=sha256\n":
+                kind = "sha256"
+            elif not re.fullmatch(rb"@.+\n|-?[0-9a-f]{40,64}( .*)?\n", line):
+                return cut
+            branches += line[:1] not in b"@-"
+        if not branches:
+            return cut
+        made = hashlib.new(kind)
+        left = os.fstat(f.fileno()).st_size - f.tell() - made.digest_size
+        while left > 0 and (block := f.read(min(left, 1 << 20))):
+            made.update(block)
+            left -= len(block)
+        return None if left == 0 and f.read() == made.digest() else "its content doesn't fit the checksum at its end"
+
+
 def check_bundle(core, runtime):
-    """Does the first bundle fit its fingerprint? bootstrap.ps1 asks the same before it uses one."""
-    bundle = next(iter(bundles(core, runtime)), None)
-    if not bundle:
-        return "there is none"
+    """What `restore` says of the first bundle, and why it can't be used, or None. bootstrap.ps1 compares it
+    with its fingerprint too, before it uses one."""
+    found = bundles(core, runtime)
+    if not found:
+        try:
+            named = json.loads((core / "instance.json").read_text(encoding="utf-8-sig"))["last_snapshot"]["bundle"]
+        except (OSError, ValueError, KeyError, TypeError):
+            named = None
+        return "there is none", f"{named}: the last complete snapshot made this bundle, and it isn't here. {LET_IT_SYNC}" if named else None
+    bundle = found[0]
     mark = runtime / f"{bundle.name}.sha256"
     try:
         made, digest = fingerprints(mark), file_hash(bundle)
+        why = None if digest in (made or []) else bundle_damage(bundle)
     except OSError as e:  # the databases can still be restored
-        return f"not checked: {e}"
+        return f"not checked: {e}", f"{bundle.name}: it can't be read: {e.strerror}. {LET_IT_SYNC}"
     if digest in (made or []):
         said = f"checked: it fits the fingerprint at {mark}"
+    elif why:
+        said = f"DAMAGED: {why}"
+        good = next((p.name for p in found[1:] if not unreadable_or(bundle_damage, p)), "none")
+        why = f"the repo's bundle is damaged: {why}. {LET_IT_SYNC} The next good one: {good}"
     elif made is None:
         said = (f"not checked: there is no fingerprint that can be read at {mark}. Compare the SHA-256 with "
                 f"the one in {mark.name} on the machine that made the bundle")
     else:
-        said = (f"CHANGED: it doesn't fit the fingerprint at {mark}. Don't run code from it unless its "
-                f"SHA-256 is the one in {mark.name} on the machine that made the bundle")
-    return f"{bundle.name}, SHA-256 {digest}: {said}"
+        why = (f"CHANGED: it doesn't fit the fingerprint at {mark}. Don't run code from it unless its "
+               f"SHA-256 is the one in {mark.name} on the machine that made the bundle")
+        said = why
+    return f"{bundle.name}, SHA-256 {digest}: {said}", why and f"{bundle.name}: {why}"
+
+
+def unreadable_or(check, file):
+    try:
+        return check(file)
+    except OSError as e:
+        return f"it can't be read: {e.strerror}"
 
 
 def restore_state(core, runtime, force=False, source=None):
@@ -560,16 +603,17 @@ def restore_state(core, runtime, force=False, source=None):
     halfway leaves it whole.
 
     A snapshot without a date that can be trusted, or that is damaged, is left out, and the next
-    one is taken. It is a failure when that leaves a database with nothing to restore. So is a log or a
-    manifest that is damaged: none is restored here, but the rest may not have synced either.
+    one is taken. It is a failure when that leaves a database with nothing to restore. So is a log, a
+    manifest or a bundle that is damaged: none is restored here, but the rest may not have synced either.
     """
     refused, groups = date_problems(core), backups(core)
+    bundle, bad_bundle = check_bundle(core, runtime)
     result = {"restored": [], "kept_live": [], "saved_aside": [], "failed": [],
-              "refused": list(refused.values()), "damaged": [], "notes": [], "bundle": check_bundle(core, runtime)}
+              "refused": list(refused.values()), "damaged": [], "notes": [], "bundle": bundle}
     there = {*groups, *(p.stem for p in runtime.glob("*.db") if not force)}
     result["failed"] += [f"{name}: refused, and its database has no other backup" for name in refused
                          if database_of(name) not in there]
-    result["failed"] += unused_damage(core, source or machine(runtime))
+    result["failed"] += unused_damage(core, source or machine(runtime)) + ([bad_bundle] if bad_bundle else [])
     sums = {"-".join(p.name.split("-")[1:-2]) for p in (core / "sums").glob("state-*.db.sha256")}
     for db_stem in sorted(sums - {*groups, *(p.stem for p in runtime.glob("*.db"))}):
         result["notes"] += not_here(core, db_stem)
@@ -804,6 +848,8 @@ def status(core, runtime):
         "handoffs": listing(core / "handoffs", "*.md"),
         "runtime_dbs": listing(runtime, "*.db"),
         "damaged": [*(f"{p.name}: {why}. {LET_IT_SYNC}" for p in saved if (why := problem(p))),
+                    *(f"{p.name}: {why}. {LET_IT_SYNC}" for p in bundles(core, runtime)
+                      if (why := unreadable_or(bundle_damage, p))),
                     *manifest_problem(core)],
         "not_checked": [p.name for p in saved if not read_sum(core, p.name)],
     }

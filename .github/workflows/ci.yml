@@ -140,6 +140,8 @@ jobs:
           Copy-Item $Good "$Core\repo\eli-busy.bundle"
           (Get-Item "$Core\repo\eli-cut.bundle").LastWriteTime = (Get-Date).AddMinutes(1)
           (Get-Item "$Core\repo\eli-busy.bundle").LastWriteTime = (Get-Date).AddMinutes(2)
+          [IO.File]::WriteAllBytes("$Core\repo\eli-tiny.bundle", [IO.File]::ReadAllBytes($Good)[0..29])
+          (Get-Item "$Core\repo\eli-tiny.bundle").LastWriteTime = (Get-Date).AddMinutes(3)
           Rename-Item $Good "eli-other.bundle"  # else this host's own comes first
           $Busy = [IO.File]::Open("$Core\repo\eli-busy.bundle", "Open", "Read", "None")
           $Third = Join-Path $env:RUNNER_TEMP "third machine"
@@ -148,4 +150,5 @@ jobs:
           Write-Host $Said
           Check ($Said -match "eli-busy.bundle could not be read") "a bundle in use is named"
           Check ($Said -match "eli-cut.bundle could not be cloned") "a bundle that is cut short is named"
+          Check ($Said -match "eli-tiny.bundle is damaged") "a bundle that is cut short early is named"
           Check ((git -C "$Third\repo" rev-parse never-pushed) -eq $Sha) "the next bundle was used"

@@ -389,6 +389,63 @@ class CutFiles(unittest.TestCase):
         (self.core / "telemetry" / mine).write_text("")
         self.assertIn(mine, self.restore("a", "--force")[1]["failed"][0])
 
+    def test_a_bundle_that_is_cut_short_is_never_reported_as_good(self):
+        self.fill("a", 3)
+        name = self.snapshot("a", 1)["bundle"]
+        bundle = self.core / "repo" / name
+        good = bundle.read_bytes()
+        pack = good.index(b"PACK")
+        zeros = bytearray(good)
+        zeros[pack + 20:pack + 40] = bytes(20)
+        broken = {n: good[:n] for n in (0, 1, 15, 16, 17, 40, 61, pack - 1, pack, pack + 1, pack + 12, len(good) - 21, len(good) - 1)}
+        for what, content in {**broken, "a block of zeros": bytes(zeros), "zeros at the start": bytes(64) + good[64:],
+                              "all zeros": bytes(len(good)), "more at the end": good + b"x"}.items():
+            bundle.write_bytes(content)
+            for where in "a", f"new machine {what}":
+                with self.subTest(what, where=where):
+                    code, out, err = self.tool(where, "restore")
+                    said = json.loads(out)
+                    self.assertEqual((code, len(self.rows(where))), (1, 3), err)
+                    self.assertIn("DAMAGED", said["bundle"])
+                    self.assertIn(f"{name}: the repo's bundle is damaged", " ".join(said["failed"]))
+            code, out, _ = self.tool("a", "status")
+            self.assertEqual(code, 1)
+            self.assertIn(name, " ".join(json.loads(out)["damaged"]))
+        bundle.write_bytes(good)
+        (self.core / "repo" / "eli-older.bundle").write_bytes(good[:-1])
+        os.utime(self.core / "repo" / "eli-older.bundle", (1, 1))
+        self.assertEqual(self.tool("b", "restore")[0], 0)  # only the one that would be used counts
+        bundle.write_bytes(good[:-1])
+        (self.core / "repo" / "eli-older.bundle").write_bytes(good)
+        os.utime(self.core / "repo" / "eli-older.bundle", (1, 1))
+        self.assertIn("The next good one: eli-older.bundle", self.tool("b", "restore")[1])
+        for file in (self.core / "repo").glob("*.bundle"):
+            file.unlink()
+        code, out, _ = self.tool("b", "restore")
+        self.assertEqual((code, json.loads(out)["bundle"]), (1, "there is none"))
+        self.assertIn(f"{name}: the last complete snapshot made this bundle, and it isn't here", out)
+
+    def test_every_kind_of_whole_bundle_passes(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, env=self.env, capture_output=True)
+        for kind in "sha1", "sha256":
+            repo, file = self.root / kind, self.root / f"{kind}.bundle"
+            subprocess.run(["git", "init", "-q", "-b", "main", f"--object-format={kind}", str(repo)], check=True, env=self.env)
+            (repo / "f").write_bytes(os.urandom(3_000_000))  # more than one block
+            git("add", "f")
+            git("commit", "-q", "-m", "two\nlines")
+            git("branch", "b\u00e9")
+            git("tag", "-a", "-m", "x", "v1")
+            for refs in (["--all"], ["main"], ["HEAD", "--glob=refs/heads/*"]):
+                with self.subTest(kind, refs=refs):
+                    git("bundle", "create", str(file), *refs)
+                    self.assertIsNone(snapshot.bundle_damage(file))
+            file.write_bytes(file.read_bytes()[:-1])
+            self.assertIn("checksum", snapshot.bundle_damage(file))
+            git("commit", "-q", "--allow-empty", "-m", "y")
+            git("bundle", "create", str(file), "main~1..main")  # it names a commit it needs
+            self.assertIsNone(snapshot.bundle_damage(file))
+
     def test_a_kill_between_the_bundle_and_its_fingerprint_leaves_one_that_fits(self):
         self.fill("a", 1)
         self.snapshot("a", 1)
@@ -409,17 +466,17 @@ class CutFiles(unittest.TestCase):
                     snapshot.snapshot_repo(self.core, runtime, self.repo)
                 except KeyboardInterrupt:
                     pass
-            self.assertIn("checked: it fits", snapshot.check_bundle(self.core, runtime), done)
+            self.assertIn("checked: it fits", snapshot.check_bundle(self.core, runtime)[0], done)
         self.assertEqual(len(done), 3)
         bundle, = (self.core / "repo").glob("*.bundle")
         bundle.write_bytes(bundle.read_bytes() + b"x")  # someone else's change is still seen, and not blessed
-        self.assertIn("CHANGED", snapshot.check_bundle(self.core, runtime))
-        for step, says in ((2, "CHANGED"), (3, "checked: it fits")):  # the changed one is there, and then the new one
+        self.assertIn("DAMAGED", snapshot.check_bundle(self.core, runtime)[0])
+        for step, says in ((2, "DAMAGED"), (3, "checked: it fits")):  # the changed one is there, and then the new one
             done = []
             with mock.patch.dict(os.environ, self.env), mock.patch.object(snapshot, "atomic_publish", publish), \
                     mock.patch("sys.stderr"), self.assertRaises(KeyboardInterrupt):
                 snapshot.snapshot_repo(self.core, runtime, self.repo)
-            self.assertIn(says, snapshot.check_bundle(self.core, runtime))
+            self.assertIn(says, snapshot.check_bundle(self.core, runtime)[0])
 
 
 if __name__ == "__main__":

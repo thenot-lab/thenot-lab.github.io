@@ -51,6 +51,8 @@ class Setup:
             SimpleNamespace(Name=p.name, BaseName=p.stem, FullName=str(p)) for p in s.bundles()]),
         "try { $Hash =": lambda s: s.v.update(Hash=s.hash(s.v["Bundle"])),
         "try { $Made =": lambda s: s.v.update(Made=snapshot.fingerprints(Path(s.v["Mark"]))),
+        "$Heads =": lambda s: s.v.update(Heads=subprocess.run(
+            ["git", "bundle", "list-heads", s.v["Bundle"]], env=s.env, capture_output=True, text=True).stdout.splitlines()),
         "$Rest =": lambda s: s.v.update(Rest=", ".join(f.Name for f in s.v["Found"] if f.Name != s.v["Used"])),
     }
 
@@ -519,6 +521,20 @@ class BundleTests(unittest.TestCase):
             self.setup_script("x")
         self.assertFalse(self.repo("x").exists())
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), outer_refs)
+
+    def test_a_bundle_cut_so_early_that_git_sees_an_empty_repo_is_named_and_the_next_one_tried(self):
+        self.new_repo("a")
+        lost = self.commit("a", "not-pushed")
+        good = self.backup("a")[0]
+        cut = self.folder / "eli-x.bundle"
+        for size in (0, 16, 40, 61):
+            with self.subTest(size):
+                cut.write_bytes((self.folder / good).read_bytes()[:size])
+                if self.repo("x").exists():
+                    remove(self.repo("x"))
+                self.assertIn("eli-x.bundle is damaged", self.setup_script("x"))
+                self.assertEqual(self.refs("x")["refs/heads/not-pushed"], lost)
+                self.assertIn("eli-x.bundle is damaged", self.setup_script("x"))  # a repo that is there is left as it is
 
     def test_a_bundle_that_cannot_be_read_is_named_and_the_next_one_tried(self):
         self.new_repo("a")

@@ -68,6 +68,11 @@ foreach ($File in $Found) {
         Write-Warning "$($File.Name) CHANGED: it doesn't fit the fingerprint at $Mark, so it is not used. Its SHA-256 is $Hash. If that is the one in $MarkName on the machine that made it, copy that file to $Mark and run this again."
         continue
     }
+    $Heads = @(git bundle list-heads $Bundle)
+    if (-not $Heads) {  # git would make an empty repo of one that is cut short early, and call that a success
+        Write-Warning "$($File.Name) is damaged: git finds no branch in it. The next one is tried, and GitHub last."
+        continue
+    }
     # What a bundle brings goes beside what is here, as bundle/<its name>/<branch>. Nothing there is
     # removed or replaced, so a branch that was rescued once stays, and is in the next bundle.
     $Beside = "refs/remotes/bundle/$($File.BaseName)"

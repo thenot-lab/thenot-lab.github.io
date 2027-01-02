@@ -117,8 +117,8 @@ class CoreContentsTests(unittest.TestCase):
         self.assertEqual(self.refs(), branches)
 
     def test_the_bundle_is_compared_with_a_fingerprint_kept_outside_the_core(self):
-        def said():
-            return json.loads(self.run_tool("restore").stdout)["bundle"]
+        def said(ok=True):
+            return json.loads(self.run_tool("restore", ok=ok).stdout)["bundle"]
         self.assertEqual(said(), "there is none")
         self.make_repo()
         self.database(self.live, "x")
@@ -128,9 +128,11 @@ class CoreContentsTests(unittest.TestCase):
         self.assertFalse(self.mark.is_relative_to(self.core))
         self.assertTrue(said().startswith(f"{self.bundle.name}, SHA-256 {hashlib.sha256(good).hexdigest()}: checked: "))
         self.bundle.write_bytes(good + b"x")
-        self.assertIn(f"SHA-256 {hashlib.sha256(good + b'x').hexdigest()}: CHANGED", said())
-        self.mark.write_text("")  # an empty fingerprint fits nothing
-        self.assertIn("CHANGED", said())
+        self.assertIn(f"SHA-256 {hashlib.sha256(good + b'x').hexdigest()}: DAMAGED", said(ok=False))
+        self.bundle.write_bytes(good)
+        for other in ("0" * 64, ""):  # an empty fingerprint fits nothing
+            self.mark.write_text(other)
+            self.assertIn(f"SHA-256 {hashlib.sha256(good).hexdigest()}: CHANGED", said(ok=False))
         self.mark.unlink()
         self.mark.mkdir()  # one that can't be read doesn't stop the databases from being restored
         self.assertIn("not checked: ", said())
