@@ -355,7 +355,9 @@ class BundleTests(unittest.TestCase):
         self.new_repo("broken")
         first = self.git("broken", "rev-parse", "main")
         self.git("broken", "commit", "-q", "--allow-empty", "-m", "on top")
-        (self.repo("broken") / ".git" / "objects" / first[:2] / first[2:]).unlink()
+        gone = self.repo("broken") / ".git" / "objects" / first[:2] / first[2:]
+        gone.chmod(0o600)  # as in remove()
+        gone.unlink()
         for n, (repo, why) in enumerate((("nowhere", "git can't use "), ("a/repo/inside", "git can't use "),
                                          ("empty", "has no commit on the branch that is checked out"),
                                          ("shallow", "Run `git fetch --unshallow` in it"),
