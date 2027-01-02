@@ -315,6 +315,27 @@ class CutFiles(unittest.TestCase):
             self.assertIn(f"warn: {second} could not be compared with what was saved", err)
             self.assertEqual(json.loads(self.tool("a", "status")[1])["not_checked"], [second])
 
+    def test_restore_says_which_log_and_bundle_it_could_not_compare(self):
+        self.fill("a", 5)
+        (self.runtime("a") / "telemetry.jsonl").write_text('{"n": 1}\n' * 50)
+        self.snapshot("a", 1)
+        name = next((self.core / "repo").glob("*.bundle")).name
+        log = next((self.core / "telemetry").glob("*.jsonl")).name
+
+        def said(where):
+            code, out, err = self.tool(where, "restore", "--force")
+            self.assertEqual(code, 0, err)
+            return [n for n in (name, log) if f"{n} could not be compared" in " ".join(json.loads(out)["notes"])]
+        self.assertEqual(said("new"), [])
+        for file in name, log:
+            kept = self.core / "sums" / f"{file}.sha256"
+            whole = kept.read_bytes()
+            for left in (whole[:-len(whole) // 2], b"", None):  # cut, emptied, and not here yet
+                kept.write_bytes(left) if left is not None else kept.unlink()
+                self.assertEqual(said("new"), [file])
+                self.assertEqual(said("a"), [log] if file == log else [])  # the fingerprint here tells it is whole
+            kept.write_bytes(whole)
+
     def test_a_newer_copy_of_another_machine_that_is_not_here_yet_is_named_on_a_new_one(self):
         for m in "ab":
             self.fill(m, 1)
