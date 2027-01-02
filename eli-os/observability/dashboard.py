@@ -10,6 +10,7 @@ telemetry cost_usd field move from null to a number. Stdlib only.
 
 import html
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 # $ per 1M tokens (input, output).
 MODEL_RATES = {
     "claude-haiku-4-5": (1.00, 5.00),
-    "claude-sonnet-5": (3.00, 15.00),
+    "claude-sonnet-5": (2.00, 10.00),
     "claude-opus-4-8": (5.00, 25.00),
     "claude-fable-5": (10.00, 50.00),
 }
@@ -30,34 +31,53 @@ CACHE_HIT_FLOOR = 0.70
 
 def load_records(path):
     records = []
-    for line in Path(path).read_text().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
+    for line in Path(path).read_bytes().split(b"\n"):
+        try:  # as the gateway reads it: a broken byte spoils its own character, not the record
+            record = json.loads(line.decode("utf-8-sig", "replace"))
+        except ValueError:
             continue
         if isinstance(record, dict) and isinstance(record.get("project"), (str, type(None))):
             records.append(record)
     return records
 
 
+def real_calls(records):
+    """The model calls, practice runs (dry_run) left out. Older records don't say, so they count."""
+    return [r for r in records if r.get("record") == "model_call" and not r.get("dry_run")]
+
+
+def charged(rec):
+    """(model, tokens) of every attempt with a price, each at the rate of the model that ran it.
+    Older records and failed calls name only the model asked for. An id with a date at its end is
+    the same model."""
+    attempts = [(rec.get("model_answered") or rec.get("model"), rec.get("tokens") or {})]
+    if rec.get("outcome") == "failed" and not any(attempts[0][1].values()):
+        attempts = []  # nothing to price, whatever the model
+    attempts += [(a.get("model"), a) for a in rec.get("other_attempts") or () if a.get("out")]
+    return [(re.sub(r"-\d{8}$", "", str(model or "(no model named)")), tokens) for model, tokens in attempts]
+
+
+def maybe_charged(rec):
+    """How many attempts declined before they wrote anything. Whether that costs depends on the
+    reason, by a list Anthropic can change, so they have no price here."""
+    return sum(bool(not a.get("out") and (a.get("in") or a.get("cached") or a.get("cache_written")))
+               for a in rec.get("other_attempts") or ())
+
+
 def estimate_cost(rec):
-    rates = MODEL_RATES.get(rec.get("model"))
-    if not rates:
-        return 0.0
-    in_rate, out_rate = rates
-    tok = rec.get("tokens", {})
-    # "in" already leaves out the input that was read from or written to the cache.
-    units_in = (tok.get("in", 0) + tok.get("cached", 0) * CACHE_READ_RATE
-                + tok.get("cache_written", 0) * CACHE_WRITE_RATE)
-    return (units_in * in_rate + tok.get("out", 0) * out_rate) / 1_000_000
+    cost = 0.0
+    for model, tokens in charged(rec):
+        in_rate, out_rate = MODEL_RATES.get(model, (0, 0))
+        # "in" already leaves out the input that was read from or written to the cache.
+        units_in = ((tokens.get("in") or 0) + (tokens.get("cached") or 0) * CACHE_READ_RATE
+                    + (tokens.get("cache_written") or 0) * CACHE_WRITE_RATE)
+        cost += (units_in * in_rate + (tokens.get("out") or 0) * out_rate) / 1_000_000
+    return cost
 
 
 def compute_signals(records):
-    calls = [r for r in records if r.get("record") == "model_call"]
-    gates = [r for r in records if r.get("record") == "gate"]
+    calls = real_calls(records)
+    gates = [r for r in records if r.get("record") == "gate" and not r.get("dry_run")]
     total = len(calls)
     top = sum(r.get("tier") == "top" for r in calls)
     cache_hits = sum(bool(r.get("cache_hit")) for r in calls)
@@ -72,6 +92,7 @@ def compute_signals(records):
 
     return {
         "total_calls": total,
+        "practice_runs": sum(r.get("record") == "model_call" for r in records) - total,
         "top_tier_share": (top / total) if total else None,
         "top_tier_alert": bool(total and top / total > TOP_TIER_ALERT),
         "cache_hit_rate": (cache_hits / total) if total else None,
@@ -86,10 +107,11 @@ def compute_signals(records):
         "est_cost_by_day": {k: round(v, 4) for k, v in sorted(cost_by_day.items())},
         "est_cost_by_project": {k: round(v, 4) for k, v in cost_by_project.items()},
         # Models with no MODEL_RATES entry contribute $0 to the cost estimate;
-        # surface them so a blank rate reads as "unpriced", not "free".
+        # cost_note() names them, so a blank rate reads as "unpriced", not "free".
         "unpriced_models": dict(Counter(
-            r.get("model") for r in calls
-            if r.get("model") and r.get("model") not in MODEL_RATES)),
+            model for r in calls for model, _ in charged(r) if model not in MODEL_RATES)),
+        "maybe_charged": sum(map(maybe_charged, calls)),
+        "cost_unknown": sum(bool(r.get("cost_unknown")) for r in calls),
         "route_reasons": dict(Counter(r.get("route_reason") for r in calls)),
         "gate_kinds": dict(Counter(r.get("kind") for r in gates)),
         "gate_decisions": dict(Counter(r.get("decision") for r in gates)),
@@ -98,18 +120,33 @@ def compute_signals(records):
 
 def pct(x):
     """Format a 0-1 ratio as a percentage (public: reused by the demo/CLI)."""
-    return "—" if x is None else f"{x * 100:.1f}%"
+    return "n/a" if x is None else f"{x * 100:.1f}%"
 
 
-def render_html(signals):
+def cost_note(signals):
+    """What to say beside a cost: nothing, or that it is partial and why."""
+    unpriced, declined, unknown = (signals[k] for k in ("unpriced_models", "maybe_charged", "cost_unknown"))
+    why = ([f"no price is listed for {', '.join(sorted(unpriced))}"] if unpriced else []) + (
+        [f"{declined} declined attempt(s) may have been charged too"] if declined else []) + (
+        [f"{unknown} call(s) may have been charged, cost unknown"] if unknown else [])
+    return f" (partial: {'; '.join(why)})" if why else ""
+
+
+def render_html(signals, runs=None):
+    """The page. `runs` is for the demo: what it says of its calls in place of the practice runs left out."""
+    runs = html.escape(runs or f"{signals['practice_runs']} practice run(s) left out")
+    note = html.escape(cost_note(signals))
+    partial = " (partial)" if note else ""
+
     def rows(d):
         return "".join(
             f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>"
             for k, v in d.items()) or "<tr><td colspan=2>none</td></tr>"
 
-    def badge(alert):
-        return ('<span class="ok">within target</span>' if not alert
-                else '<span class="alert">over target</span>')
+    def badge(alert, missed):
+        if not signals["total_calls"]:
+            return "no data"
+        return f'<span class="alert">{missed} target</span>' if alert else '<span class="ok">within target</span>'
 
     return f"""<!doctype html>
 <meta charset="utf-8"><title>Eli OS — Telemetry Dashboard</title>
@@ -125,23 +162,23 @@ def render_html(signals):
   .ok{{color:#15803d}} .alert{{color:#b91c1c;font-weight:700}}
 </style>
 <h1>Eli OS — Telemetry Dashboard</h1>
-<p>{signals['total_calls']} model call(s). Estimated spend
-   <strong>${signals['est_cost_total_usd']:.4f}</strong>.</p>
+<p>{signals['total_calls']} model call(s), {runs}. Estimated spend
+   <strong>${signals['est_cost_total_usd']:.4f}</strong>{note}.</p>
 <div class="kpis">
   <div class="kpi"><div class="v">{pct(signals['top_tier_share'])}</div>
-    <div class="l">top-tier share {badge(signals['top_tier_alert'])}</div></div>
+    <div class="l">top-tier share {badge(signals['top_tier_alert'], 'over')}</div></div>
   <div class="kpi"><div class="v">{pct(signals['cache_hit_rate'])}</div>
-    <div class="l">cache-hit rate {badge(signals['cache_alert'])}</div></div>
+    <div class="l">cache-hit rate {badge(signals['cache_alert'], 'below')}</div></div>
   <div class="kpi"><div class="v">{pct(signals['escalation_rate'])}</div>
     <div class="l">escalation rate</div></div>
   <div class="kpi"><div class="v">${signals['est_cost_total_usd']:.2f}</div>
-    <div class="l">estimated spend</div></div>
+    <div class="l">estimated spend{partial}</div></div>
 </div>
 <h2>Tier mix</h2><table>{rows(signals['tier_mix'])}</table>
 <h2>Escalation triggers</h2><table>{rows(signals['escalation_mix'])}</table>
 <h2>Outcomes</h2><table>{rows(signals['outcome_mix'])}</table>
-<h2>Estimated cost by project</h2><table>{rows(signals['est_cost_by_project'])}</table>
-<h2>Estimated cost by day</h2><table>{rows(signals['est_cost_by_day'])}</table>
+<h2>Estimated cost by project{partial}</h2><table>{rows(signals['est_cost_by_project'])}</table>
+<h2>Estimated cost by day{partial}</h2><table>{rows(signals['est_cost_by_day'])}</table>
 <h2>Guardrail gate decisions</h2><table>{rows(signals['gate_decisions'])}</table>
 <h2>Guardrail gate kinds</h2><table>{rows(signals['gate_kinds'])}</table>
 """
@@ -153,12 +190,15 @@ def main(argv):
         return 1
     signals = compute_signals(load_records(argv[1]))
     out = argv[2] if len(argv) > 2 else "eli_dashboard.html"
-    Path(out).write_text(render_html(signals))
+    # Half a surrogate pair in a project's name can't be written as UTF-8; as a character reference it can.
+    Path(out).write_text(render_html(signals), encoding="utf-8", errors="xmlcharrefreplace")
     print(f"wrote {out}  ({signals['total_calls']} calls, "
           f"top-tier {pct(signals['top_tier_share'])}, "
-          f"est ${signals['est_cost_total_usd']:.4f})")
+          f"est ${signals['est_cost_total_usd']:.4f}{cost_note(signals)})")
     return 0
 
 
 if __name__ == "__main__":
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="backslashreplace")  # a console without the character shows its code
     sys.exit(main(sys.argv))

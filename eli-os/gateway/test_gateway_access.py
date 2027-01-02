@@ -31,7 +31,7 @@ class AccessTestCase(unittest.TestCase):
         self.urlopen = mock.Mock(side_effect=self.answer)
         for patch in (mock.patch.object(gateway, "TELEMETRY_PATH", self.log),
                       mock.patch.object(gateway.Handler, "policy", gateway.load_policy()),
-                      mock.patch.object(gateway.urllib.request, "urlopen", self.urlopen),
+                      mock.patch.object(gateway, "_open", self.urlopen),
                       mock.patch.dict(os.environ, {"ELI_GATEWAY_TOKEN": TOKEN, "ANTHROPIC_API_KEY": KEY})):
             patch.start()
             self.addCleanup(patch.stop)
@@ -95,13 +95,24 @@ class AccessTests(AccessTestCase):
     def test_negative_length_is_refused(self):
         self.assertEqual(self.ask("/route", body=None, Content_Length="-1")[0], 400)
 
+    def test_a_body_without_a_length_is_refused_and_not_sent_on(self):
+        for more in ({}, {"Content-Length": "36"}):
+            for path in ("/route", "/complete"):
+                with self.subTest(path=path, **more):
+                    body = (part for part in (b'{"task_type": "chat", ', b'"prompt": "hi"}'))
+                    status, text = self.ask(path, body=body, Authorization=f"Bearer {TOKEN}",
+                                            **{"Transfer-Encoding": "chunked"}, **more)
+                    self.assertEqual(status, 411)
+                    self.assertIn("with a Content-Length", json.loads(text)["error"])
+        self.urlopen.assert_not_called()
+
     def failing(self, error, key=KEY):
         self.urlopen.side_effect = error
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": key}), mock.patch.object(gateway.time, "sleep"):
             status, text = self.ask(Authorization=f"Bearer {TOKEN}")
         self.assertEqual(status, 200)
         self.assertNotIn(KEY, text)
-        self.assertNotIn(KEY, self.log.read_text())
+        self.assertNotIn(KEY, self.log.read_text(encoding="utf-8"))
         return json.loads(text)["response"]["error"]
 
     def test_a_stray_line_ending_on_the_key_is_harmless(self):
@@ -111,7 +122,7 @@ class AccessTests(AccessTestCase):
             self.assertEqual(self.urlopen.call_args[0][0].get_header("X-api-key"), KEY)
 
     def test_a_broken_key_is_named_but_not_shown(self):
-        for key in (f"{KEY}\r{KEY}", f"{KEY}\u2019"):
+        for key in (f"{KEY}\r{KEY}", KEY + os.fsdecode(b"\xe2\x80\x99")):
             self.assertIn("can't be in a key", self.failing(None, key))
 
     def test_library_errors_stay_in_the_private_log(self):
@@ -151,7 +162,7 @@ class AccessTests(AccessTestCase):
     def test_an_unwritable_log_does_not_lose_the_answer(self):
         self.stderr = mock.Mock(write=mock.Mock(side_effect=OSError("full")))
         self.assertIn("details", self.failing(gateway.urllib.error.URLError(f"no route {KEY}")))
-        self.assertIn('"failed"', self.log.read_text())
+        self.assertIn('"failed"', self.log.read_text(encoding="utf-8"))
 
 
 class OddInputTests(AccessTestCase):

@@ -93,6 +93,7 @@ class HandoffPushTests(unittest.TestCase):
         calls = [[getattr(a, "value", None) for a in n.args[:2]] for n in nodes
                  if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "git"]
         self.assertEqual(sorted(calls), [["bundle", "create"], ["bundle", "list-heads"], ["cat-file", "--batch-check"],
+                                         ["clone", "-q"],  # of a bundle, to see that all of it can be read
                                          ["rev-parse", "--is-shallow-repository"]])
 
 

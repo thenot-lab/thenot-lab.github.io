@@ -28,11 +28,11 @@ PATTERN_FILES = [
 
 
 def load_index(brain=BRAIN):
-    return json.loads((Path(brain) / "workflows" / "workflow_index.json").read_text())
+    return json.loads((Path(brain) / "workflows" / "workflow_index.json").read_text(encoding="utf-8"))
 
 
 def _read(brain, rel):
-    return (Path(brain) / rel).read_text()
+    return (Path(brain) / rel).read_text(encoding="utf-8")
 
 
 def cache_key(project, workflow_id, version, role):

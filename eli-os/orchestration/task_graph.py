@@ -21,6 +21,19 @@ TERMINAL = {DONE, SKIPPED, FAILED, BLOCKED}
 SATISFYING = {DONE, SKIPPED}  # a dependency in one of these lets dependents run
 
 
+def failure_reason(error):
+    """The error's type and its cause's in one line. Its text may quote anything, a key included, so
+    it is only added for a class that says we wrote it ourselves (own_text)."""
+    cause = f" (from {type(error.__cause__).__name__})" if error.__cause__ is not None else ""
+    reason = type(error).__name__ + cause
+    if getattr(type(error), "own_text", False):
+        try:
+            reason += f": {error}"
+        except Exception:  # noqa: BLE001 — a text that can't be made is left out
+            pass
+    return " ".join(reason.split())[:300]
+
+
 class Node:
     def __init__(self, id, run, tier=None, depends_on=(), condition=None,
                  idempotent=True, irreversible=False, idempotency_key=None,
@@ -115,6 +128,7 @@ class TaskGraph:
         aggregate = {
             "results": results,
             "statuses": {nid: n.status for nid, n in self.nodes.items()},
+            "errors": {nid: n.error for nid, n in self.nodes.items() if n.status == FAILED},
             "log": list(self.log),
         }
         if self.review_fn is not None:
@@ -159,7 +173,7 @@ class TaskGraph:
             try:
                 return True, n.run(dict(results))
             except Exception as e:  # noqa: BLE001 — surfaced as node failure
-                last_err = repr(e)
+                last_err = failure_reason(e)
                 n.retries = attempt
                 if attempt + 1 < attempts and self.backoff_base:
                     time.sleep(self.backoff_base * (2 ** attempt))

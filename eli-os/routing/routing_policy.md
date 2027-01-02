@@ -21,7 +21,8 @@ tier, whatever its size or project. The policy store's names for the first two
 (`decision_is_high_impact`, `output_is_security_critical`) are accepted too, through
 `risk_flag_aliases`. Only the tier changes: the project's batch and workflow settings
 still apply. A flag nobody knows changes nothing, but raises an `unknown_risk_flags`
-alert, and a project that no table lists raises an `unknown_project` alert.
+alert. A project that no table lists raises an `unknown_project` alert, and a request
+without a project a `no_project` one.
 Order: risk flags → project rule → the other rules → default.
 
 Two standing rules from the tree:
