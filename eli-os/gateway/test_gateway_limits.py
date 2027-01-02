@@ -219,11 +219,12 @@ class PaidAnswerTests(LimitsTestCase):
                 self.assertIn("PAID", json.dumps(self.complete()[1]))
                 record = self.records()[-1]
                 self.assertEqual((set(record["tokens"].values()), record["cache_hit"]), ({0}, False))
-                self.assertIn("no token counts", self.stderr.getvalue())
+                self.assertIn("16000 tokens count toward the daily ceiling for it", self.stderr.getvalue())
                 self.stderr.truncate(0)
+        self.start_log_over()
         self.answer["usage"] = {"input_tokens": None, "output_tokens": 12}
-        self.complete()
-        self.assertEqual(gateway.tokens_used_today("companionbot"), 12)
+        self.complete(max_tokens=100)
+        self.assertEqual(gateway.tokens_used_today("companionbot"), 112)
 
     def test_an_answer_outlives_a_log_that_cannot_be_written(self):
         for error in (PermissionError(13, "denied"), OSError("disk full"), ValueError("no OSError")):

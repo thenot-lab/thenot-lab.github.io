@@ -139,11 +139,11 @@ class RoutingTests(unittest.TestCase):
 
     def test_a_project_no_table_lists_is_reported(self):
         for project, alerts in (("companion_bot", ["unknown_project:'companion_bot'"]),
-                                ("consulting", []), (None, []), ("", []), ("  ", [])):
+                                ("consulting", []), (None, ["no_project"]), ("", ["no_project"]), ("  ", ["no_project"])):
             with self.subTest(project=project), mock.patch("sys.stderr", new=io.StringIO()) as log:
                 decision = gateway.route({"project": project, "task_type": "chat"}, self.policy)
                 self.assertEqual((decision["tier"], decision["alerts"]), ("haiku", alerts))
-                self.assertEqual(log.getvalue().count("no table lists the project"), len(alerts))
+                self.assertEqual(log.getvalue().count("no table lists the project"), project == "companion_bot")
 
     def test_a_project_with_only_a_ceiling_is_not_unknown(self):
         policy = {**self.policy, "project_overrides": {}}

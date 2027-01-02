@@ -111,6 +111,7 @@ def compute_signals(records):
         "unpriced_models": dict(Counter(
             model for r in calls for model, _ in charged(r) if model not in MODEL_RATES)),
         "maybe_charged": sum(map(maybe_charged, calls)),
+        "cost_unknown": sum(bool(r.get("cost_unknown")) for r in calls),
         "route_reasons": dict(Counter(r.get("route_reason") for r in calls)),
         "gate_kinds": dict(Counter(r.get("kind") for r in gates)),
         "gate_decisions": dict(Counter(r.get("decision") for r in gates)),
@@ -124,9 +125,10 @@ def pct(x):
 
 def cost_note(signals):
     """What to say beside a cost: nothing, or that it is partial and why."""
-    unpriced, declined = signals["unpriced_models"], signals["maybe_charged"]
+    unpriced, declined, unknown = (signals[k] for k in ("unpriced_models", "maybe_charged", "cost_unknown"))
     why = ([f"no price is listed for {', '.join(sorted(unpriced))}"] if unpriced else []) + (
-        [f"{declined} declined attempt(s) may have been charged too"] if declined else [])
+        [f"{declined} declined attempt(s) may have been charged too"] if declined else []) + (
+        [f"{unknown} call(s) may have been charged, cost unknown"] if unknown else [])
     return f" (partial: {'; '.join(why)})" if why else ""
 
 
@@ -141,9 +143,10 @@ def render_html(signals, runs=None):
             f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>"
             for k, v in d.items()) or "<tr><td colspan=2>none</td></tr>"
 
-    def badge(alert):
-        return ('<span class="ok">within target</span>' if not alert
-                else '<span class="alert">over target</span>')
+    def badge(alert, missed):
+        if not signals["total_calls"]:
+            return "no data"
+        return f'<span class="alert">{missed} target</span>' if alert else '<span class="ok">within target</span>'
 
     return f"""<!doctype html>
 <meta charset="utf-8"><title>Eli OS — Telemetry Dashboard</title>
@@ -163,9 +166,9 @@ def render_html(signals, runs=None):
    <strong>${signals['est_cost_total_usd']:.4f}</strong>{note}.</p>
 <div class="kpis">
   <div class="kpi"><div class="v">{pct(signals['top_tier_share'])}</div>
-    <div class="l">top-tier share {badge(signals['top_tier_alert'])}</div></div>
+    <div class="l">top-tier share {badge(signals['top_tier_alert'], 'over')}</div></div>
   <div class="kpi"><div class="v">{pct(signals['cache_hit_rate'])}</div>
-    <div class="l">cache-hit rate {badge(signals['cache_alert'])}</div></div>
+    <div class="l">cache-hit rate {badge(signals['cache_alert'], 'below')}</div></div>
   <div class="kpi"><div class="v">{pct(signals['escalation_rate'])}</div>
     <div class="l">escalation rate</div></div>
   <div class="kpi"><div class="v">${signals['est_cost_total_usd']:.2f}</div>

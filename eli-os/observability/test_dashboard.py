@@ -8,6 +8,7 @@ Offline: synthetic telemetry records; no network.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,12 @@ class PriceTests(unittest.TestCase):
         for paid in (dict(failed, outcome="ok"), dict(failed, tokens={"in": 1})):
             self.assertIn("no price is listed for new", dashboard.cost_note(dashboard.compute_signals([paid])))
 
+    def test_a_call_that_may_have_been_charged_makes_the_total_partial(self):
+        for outcome in ("failed", "ok"):
+            lost = dict(model_call("opus", "claude-opus-4-8", outcome=outcome, tokens={"in": 0, "out": 0}), cost_unknown=True)
+            signals = dashboard.compute_signals([lost, lost, dict(lost, cost_unknown=False), dict(lost, dry_run=True)])
+            self.assertIn("$0.0000</strong> (partial: 2 call(s) may have been charged, cost unknown).", dashboard.render_html(signals))
+
 
 class DemoTests(unittest.TestCase):
     def test_the_demo_says_its_calls_are_practice_runs(self):
@@ -210,6 +217,14 @@ class EncodingTests(unittest.TestCase):
 
 
 class HtmlTests(unittest.TestCase):
+    def test_a_rate_under_its_floor_is_below_target_and_no_calls_are_no_data(self):
+        def labels(*records):
+            page = dashboard.render_html(dashboard.compute_signals(records))
+            return [re.sub("<.*?>", "", re.search(f"{what} (.*?)</div>", page)[1]) for what in ("top-tier share", "cache-hit rate")]
+        self.assertEqual(labels(model_call("top", "claude-fable-5")), ["over target", "below target"])
+        self.assertEqual(labels(model_call("haiku", "claude-haiku-4-5", cache_hit=True)), ["within target"] * 2)
+        self.assertEqual(labels(dict(model_call("top", "claude-fable-5"), dry_run=True)), ["no data"] * 2)
+
     def test_html_is_self_contained(self):
         s = dashboard.compute_signals([model_call("opus", "claude-opus-4-8")])
         out = dashboard.render_html(s)

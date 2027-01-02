@@ -49,9 +49,12 @@ In this order, and every refusal comes back as `{"error": ...}` with nothing spe
    screen only flags (see `alerts`) and the request is still sent: a flag is a hint, and so
    is the lack of one. If the checks can't run at all, nothing is sent.
 2. **Daily token ceiling** of the project, from `../memory/policy_seed.json`, against
-   the tokens in the telemetry log since 00:00 UTC: input, cached or not, and output. If
-   the log or the ceiling can't be read, projects with a ceiling are refused and the
-   reason is on stderr.
+   the tokens in the telemetry log since 00:00 UTC: input, cached or not, and output, and
+   `max_tokens` for each try whose cost is unknown (below). The ceiling is checked before a
+   call and its tokens count after it, so calls sent at the same moment can pass it
+   together. Leave room: set it below your real limit by what the calls you send at once
+   can use. If the log or the ceiling can't be read, projects with a ceiling are refused
+   and the reason is on stderr.
 3. **`max_tokens`** is cut to the tier's `max_tokens_cap` in `model_tree.json` (16,000
    for Haiku, 32,000 for the others, 16,000 if the file names none), with a
    `max_tokens_cut` alert. To allow more, raise that tier's `max_tokens_cap` there, up to
@@ -62,6 +65,19 @@ The answer then gets the same guardrails; one the content filter denies is withh
 though it was paid for. A `dry_run` runs the input check and the cap, skips the ceiling
 and spends nothing. Its records say `dry_run: true`, and no count, share, ceiling or alert
 includes them. The policy files are read once, so restart the gateway after a change.
+
+**A call can be paid for without an answer.** When a request was sent and no token counts
+came back (the time ran out, the connection closed, the answer was cut short, a 5xx other than 529), it may
+have been charged. The error then says so, the decision has a `cost_unknown` alert, and the
+record says `cost_unknown: true`. Look at the usage in the Claude Console before you ask again:
+that is a new call, which can be charged too. A `request_id` is only a label in the log, so
+sending the same one again prevents no second charge. The gateway itself never repeats a call
+that timed out after it was sent.
+
+**How long a caller can wait.** About 13 minutes: up to 3 tries, none of which starts later
+than 3 minutes after the first, the waits between them included, and each ends when the API
+is silent for 10 minutes. Give your client a longer limit than that. A caller that hangs up
+doesn't stop the call, or its cost.
 
 **The log is the count.** Move or rotate the telemetry log only at 00:00 UTC, and set
 `ELI_TELEMETRY` to a full path, or the day's count starts again. If a record can't be
@@ -98,7 +114,7 @@ stand-in API on this machine.
 | Guardrails before and after the call | `_check()` |
 | Daily token ceiling | `_over_ceiling()` + `tokens_used_today()` |
 | Per-tier model config (thinking / effort / fallbacks / `max_tokens` cap) | `build_payload()` |
-| Model call with retry on 408, 409, 429 and 5xx unless `x-should-retry` says otherwise, `retry-after` honored up to 60 seconds, no redirects | `call_model()` |
+| Model call with retry on 408, 409, 429 and 5xx unless `x-should-retry` says otherwise, `retry-after` honored up to 60 seconds, no try later than 3 minutes after the first, no redirects | `call_model()` |
 | Telemetry: `model_call` + `gate` JSONL records | `model_call_record()` / `gate_record()` |
 
 In a project whose `top_tier_access` is `escalation_only`, work that the rules would send
@@ -109,7 +125,7 @@ Callers of `/complete` are trusted with both, and the token decides who they are
 Capitals and spaces around a project's name don't matter; in the tables it is lower case.
 List every project in `../memory/policy_seed.json` and give it a daily token ceiling, and name
 the project in each request. A name that no table lists raises an `unknown_project` alert, also
-on stderr.
+on stderr. A call without a project raises a `no_project` alert, because no ceiling holds for it.
 
 A known risk flag always wins the tier, also in a project whose top tier is
 `escalation_only`: that is an escalation, logged with the trigger `policy`. The

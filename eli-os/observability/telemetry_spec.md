@@ -28,10 +28,13 @@ One record per model call (node), appended to a JSONL log.
   "batch": false,
   "batch_requested": false,
   "latency_ms": 0,
+  "tries": 2,
+  "cost_unknown": false,
+  "unknown_tokens": 0,
   "cost_usd": 0.0,
   "confidence": 0.0,
-  "guardrail_flags": ["none | not_checked | injection_suspected | irreversible_gate | rbac_denied | content_filter"],
-  "outcome": "ok | retried | failed",
+  "guardrail_flags": ["none | not_checked | injection_suspected | content_filter"],
+  "outcome": "ok | failed",
   "dry_run": false
 }
 ```
@@ -48,12 +51,20 @@ Input read from the cache is `cached`, and input written to it is `cache_written
 (older records don't have it). The dashboard prices them at 1, 0.1 and 1.25 times the
 model's input rate. A count the API didn't give is 0.
 
+`cost_unknown: true` marks a call that may have been charged without the API saying how
+much: at least one try was sent and then timed out, lost its connection, or came back with
+anything but a refusal (a 4xx, or 529 "overloaded") or an answer with whole token counts. `unknown_tokens` is the
+call's `max_tokens` for each such try, and counts toward the daily ceiling. The usage page
+of the Claude Console shows what was really charged. Older records have neither field, so the
+dashboard says nothing of theirs. `tries` is there only when a call took more than one.
+
 `model_answered` differs from `model` when a fallback answered (`../gateway/README.md`), or
 when the API adds a date to the name. It is null for a failed call and a practice run. The
 dashboard charges a call at the rate of the model that answered, and where a record doesn't
 say, at the rate of the one asked for. A model with no rate in `dashboard.py` adds nothing to
-the cost, so the page then calls its totals partial and names the models. A failed call
-without tokens adds nothing and doesn't make them partial.
+the cost, so the page then calls its totals partial and names the models. A call marked
+`cost_unknown` makes them partial too, and the page says how many there are. Any other
+failed call without tokens adds nothing.
 
 `other_attempts` holds the attempts before the one that answered, from the API's
 `usage.iterations`; `tokens` is the answering attempt alone. It is empty when the first model
@@ -119,25 +130,24 @@ and no `model_call` record, because no call was made.
 | Cost per project / day | Budget ceilings from the policy store | approaching daily ceiling |
 | Escalation rate + trigger mix | Rising escalations = a routing rule or prompt needs work | trend up week-over-week |
 | Guardrail flags | Security posture of the gateway itself | any `injection_suspected` acting on an action tool |
-| Failed / retried nodes | Reliability | spike |
+| Failed calls (`outcome`) and repeated ones (`tries`) | Reliability | spike |
 
 ## Guardrails (the safety gate)
 
 Every request passes these before and after the model call:
 
 1. **RBAC** — the profile/policy store authorizes the user for the tools/actions
-   requested; deny → `rbac_denied`. A tool that isn't in the gate's own table
+   requested; deny → an `rbac_denial` gate record. A tool that isn't in the gate's own table
    (`TOOL_CONFIG`) is denied for everyone. An operation (`read:delete`) that has no
    line of its own there counts as irreversible, whatever the tool does without it.
 2. **Content filter** — input and output screened per policy (`content_denylist`).
    A denied input is not sent. A denied answer is withheld, and its cost is logged.
 3. **Prompt-injection screen** — tool/connector/web output is untrusted
    (Eli Protocol self-defense); suspicious content is flagged and may not
-   trigger an action tool without the gate below. The gate remembers the ids of the
-   requests it flagged (the newest 10,000, until the program restarts) and pauses
-   every action of such a request. A separate program that holds the tools must pass the
-   gateway's `injection_suspected` on as `triggered_by_flagged` in each action of that
-   request, because its gate has a memory of its own. The gateway screens the whole
+   trigger an action tool without the gate below. The gate pauses every action of a
+   request it remembers flagging. Don't rely on that memory alone: keep the flag with the
+   request (from `screen_tool_output()`, or the gateway's `injection_suspected`) and pass it
+   on as `triggered_by_flagged` in each of its actions. The gateway screens the whole
    input and the answer. It still sends flagged text, because no tool goes with the
    call, and says so in the decision's `alerts`. The screen is a hint; RBAC and the
    action gate are the control, whether or not it flagged anything.
@@ -157,13 +167,13 @@ The gateway's `complete()` runs 2 and 3. 1 and 4 are `check_action()` in
 before a call (a missing policy store, say), nothing is sent and the caller is told.
 
 **Daily token ceiling.** Before a paid call the gateway adds up the project's tokens
-(`in` + `out` + `cached` + `cache_written`, of `other_attempts` too) in this log since 00:00 UTC,
-and refuses once the ceiling is reached. Cached input counts in full, whatever its price. The
-call that crosses it goes through, and so do calls already under way. If the log
-can't be read, a project with a ceiling is refused with an error that says why, since
-a limit nobody can check is no limit; a project without one goes on. A project whose
-ceiling is not a number is refused too, and so is every named project if the budgets
-can't be read. No log yet counts as zero.
+(`in` + `out` + `cached` + `cache_written`, of `other_attempts` too, + `unknown_tokens`) in this
+log since 00:00 UTC, and refuses once the ceiling is reached. Cached input counts in full,
+whatever its price. The call that crosses it goes through, and so do calls already under way,
+so leave room (`../gateway/README.md`). If the log can't be read, a project with a ceiling is
+refused with an error that says why. Give every project a ceiling and name the project in
+every request. A project whose ceiling is not a number is refused too, and so is every named
+project if the budgets can't be read. No log yet counts as zero.
 
 If a record can't be written after a call, the caller still gets the answer, the
 gateway says so on stderr, and the call's tokens count toward the ceiling until the

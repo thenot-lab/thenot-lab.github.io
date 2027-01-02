@@ -154,6 +154,19 @@ class SecretsStayInTheFileTests(ProjectTestCase):
                 self.put("app.py", line + "\n")
                 self.assertEqual([f["evidence"] for f in guardian.scan(self.dir)[0]], ["app.py:1: token = ***"])
 
+    def test_every_secret_on_a_line_is_counted_and_no_name_is_widened(self):
+        for line, shown in (
+                ("DB_PASSWORD='FAKE-hunter2'; STRIPE_TOKEN = 'FAKE-hunter2'", "2 found: PASSWORD = ***, TOKEN = ***"),
+                ("f(token='FAKE-hunter2', x=1, token='FAKE-hunter3', secret=\"FAKE-hunter4\")", "3 found: token = ***, secret = ***"),
+                ("Bearer hunter2zq9token='FAKE-x'; hunter2secret='FAKE-x'", "2 found: token = ***, secret = ***"),
+                ("password='oops token='FAKE-hunter2'", "2 found: password = ***, token = ***"),
+                ("token='short'; api_key='FAKE-hunter2'", "api_key = ***")):
+            with self.subTest(line=line):
+                self.put("app.py", line + "\n")
+                [finding] = guardian.scan(self.dir)[0]
+                self.assertEqual(finding["evidence"], "app.py:1: " + shown)
+                self.assertNotIn("hunter", json.dumps(finding))
+
     def test_no_rule_copies_the_line_it_matched(self):
         for line in ("eval(x, 'FAKE-hunter2')", "subprocess.run('db -pFAKE-hunter2', shell=True)",
                      "pickle.loads(get('FAKE-hunter2'))", "hashlib.md5(b'FAKE-hunter2')",
@@ -199,17 +212,37 @@ class CoverageTests(ProjectTestCase):
         self.assertEqual(report["asset_topology_map"], "read 3 file(s), 5 line(s); skipped "
                          "files that are not .py: 1. Findings in: bad.py")
 
+    def test_only_a_newline_ends_a_line(self):
+        (self.dir / "a.py").write_bytes("x = '\x0c \x0b \x1c \x85 \u2028 \u2029'\r\n\x0c\r\neval(x)\r\n\neval(y)".encode())
+        report = guardian.run_guardian(self.dir)
+        self.assertEqual([t["id"] for t in report["threat_model"]], ["code-eval:a.py:3", "code-eval:a.py:5"])
+        self.assertEqual(report["scan_coverage"]["lines_read"], 5)
+
+    def test_the_report_says_what_is_looked_for_as_the_rules_have_it(self):
+        self.put("a.py", CLEAN)
+        rule = {"id": "r", "re": "(x)", "shows": "{}", "stride": "I", "threat": "A new threat", "confidence": 1}
+        with mock.patch.object(guardian, "RULES", [*guardian.RULES, rule]):
+            [said] = [a for a in guardian.run_guardian(self.dir)["assumptions"] if "looked for" in a]
+        for part in ("on single lines only: ", "; Hardcoded credential; ", "; A new threat. Anything else is not reported"):
+            self.assertIn(part, said)
+
+    def test_the_report_claims_nothing_that_no_one_checked(self):
+        self.put("a.py", "eval(x)\n")
+        said = json.dumps(guardian.run_guardian(self.dir))
+        for claim in ("home_executable", "home-executable", "attacker_profile", "control_tradeoffs"):
+            self.assertNotIn(claim, said)
+
     def test_what_cannot_be_read_is_counted(self):
         self.put("a.py", CLEAN)
         self.put("locked.py", "eval(x)\n")
         (self.dir / "wide.py").write_bytes("eval(x)\n".encode("utf-16"))
-        read = Path.read_text
+        read = Path.read_bytes
 
-        def read_text(path, *args, **kwargs):
+        def read_bytes(path):
             if path.name == "locked.py":
                 raise PermissionError(13, "no")
-            return read(path, *args, **kwargs)
-        with mock.patch.object(Path, "read_text", read_text):
+            return read(path)
+        with mock.patch.object(Path, "read_bytes", read_bytes):
             skipped = self.skipped()
         self.assertEqual(skipped, {"files that can't be read": 1, "files that are not plain text": 1})
 
@@ -285,8 +318,8 @@ class CoverageTests(ProjectTestCase):
         for piece in ("select {a", "subprocess.a(shell ", "subprocess.a(", "token = '", "token ", "eval ",
                       "verify ", "a"):
             for rule in guardian.RULES:
-                m = re.search(rule["re"], (piece * size)[:size])
-                if m and "then" in rule:
+                found = list(re.finditer(rule["re"], (piece * size)[:size]))
+                if found and "then" in rule:
                     re.search(rule["then"], (piece * size)[:size])
         self.assertLess(time.monotonic() - began, 5)
 
@@ -480,24 +513,21 @@ class ModelOnlyAddsNotesTests(ProjectTestCase):
                 self.assertEqual(report["not_reviewed"], self.IDS)
                 self.assertNotIn("half", json.dumps(report))
 
-    def test_a_call_that_works_is_made_once_and_one_that_fails_three_times(self):
+    def test_each_step_calls_its_model_once_even_if_that_fails(self):
         self.put("a.py", "eval(x)\n")
-        for answer, calls in (({"return_value": []}, 1), ({"return_value": None}, 1), ({"side_effect": TimeoutError}, 3)):
+        for answer in ({"return_value": []}, {"return_value": None}, {"side_effect": TimeoutError}):
             with self.subTest(answer=answer):
                 model_fn = mock.Mock(**answer)
                 guardian.run_guardian(self.dir, model_fn=model_fn)
-                self.assertEqual(model_fn.call_count, 3 * calls)  # three stages
+                self.assertEqual(model_fn.call_count, 3)  # three stages
 
-    def test_a_call_that_fails_once_is_repeated(self):
-        left = [1]
-
-        def flaky(findings):
-            if left and left.pop():
-                raise TimeoutError
-            return [{"id": f["id"], "note": "n"} for f in findings]
-        report = self.run_with(flaky, "triage")
-        self.assertEqual(report["model_steps"][0]["status"], "done")
-        self.assertEqual(report["not_reviewed"], [])
+    def test_with_no_findings_no_model_is_asked_and_the_steps_say_so(self):
+        self.put("a.py", CLEAN)
+        model_fn = mock.Mock(return_value=[])
+        report = guardian.run_guardian(self.dir, model_fn=model_fn)
+        model_fn.assert_not_called()
+        self.assertEqual([(s["stage"], s["status"], s["error"]) for s in report["model_steps"]],
+                         [(stage, "no findings, so no model was asked", None) for stage in ("triage", "stride", "semantic")])
 
     def test_a_reply_that_is_not_a_list_is_a_failure(self):
         for reply in (None, {}, "no findings"):

@@ -63,6 +63,7 @@ API_VERSION = "2023-06-01"
 FALLBACK_BETA = "server-side-fallback-2026-06-01"
 DEFAULT_MAX_TOKENS = 16000
 RETRY_AFTER_MAX = 60.0  # seconds: the longest wait the API can ask of us
+RETRY_SECONDS = 180  # no try starts later than this after the first one
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "observability"))  # for _guardrails()
@@ -182,6 +183,8 @@ def route(request, policy):
         decision["alerts"].append(f"unknown_project:{features['project']!r}")
         _log_private(decision, f"no table lists the project {features['project']!r}: give it a "
                                "daily ceiling in memory/policy_seed.json")
+    if not features["project"]:
+        decision["alerts"].append("no_project")  # so no daily ceiling holds for it
     resolved = None
     if features["task_type"] in overrides:
         resolved = _resolve_override(overrides[features["task_type"]])
@@ -323,7 +326,11 @@ def _retryable(error):
 
 
 def call_model(decision, request, api_key=None, max_retries=2):
-    """POST /v1/messages via stdlib urllib, with retry: see _retryable()."""
+    """POST /v1/messages via stdlib urllib, with retry: see _retryable().
+
+    Leaves in the decision how many `tries` it took, and as `unknown_tokens` the max_tokens of
+    every try that was sent, may have been charged and came back without saying what it cost.
+    """
     if request.get("dry_run"):
         return {"dry_run": True, "payload": build_payload(decision, request)}
     api_key = (api_key or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
@@ -337,26 +344,32 @@ def call_model(decision, request, api_key=None, max_retries=2):
     if decision["tier"] == "top":
         headers["anthropic-beta"] = FALLBACK_BETA
     body = json.dumps(payload).encode()
-    last_err = None
+    ends, unknown = time.monotonic() + RETRY_SECONDS, 0
     for attempt in range(max_retries + 1):
+        # This try counts as charged until something shows that it wasn't, or what it cost.
+        decision.update(tries=attempt + 1, unknown_tokens=unknown + payload["max_tokens"])
         req = urllib.request.Request(API_URL, data=body, headers=headers, method="POST")
         try:
             with _open(req, timeout=600) as resp:
-                return json.loads(resp.read())
+                response = json.loads(resp.read())
+            if _says_cost(response):
+                decision["unknown_tokens"] = unknown
+            return response
         except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 or e.code == 529:  # the API refused it, or was too busy to start
+                decision["unknown_tokens"] = unknown
             _log_private(decision, f"HTTP {e.code}: {e.read().decode(errors='replace')}")
-            last_err = CallerError(f"the model API answered HTTP {e.code}" + (
+            cause, error = e, CallerError(f"the model API answered HTTP {e.code}" + (
                 ", a redirect; the gateway follows none, because it would pass the API key on"
                 if 300 <= e.code < 400 else ""))
-            if not _retryable(e) or attempt == max_retries:
-                raise last_err from e
-            time.sleep(_retry_after(e.headers.get("retry-after"), attempt))
-        except urllib.error.URLError as e:
-            last_err = RuntimeError(f"connection error: {e.reason}")
-            if attempt == max_retries:
-                raise last_err from e
-            time.sleep(2 ** (attempt + 1))
-    raise last_err
+            wait = _retry_after(e.headers.get("retry-after"), attempt) if _retryable(e) else math.inf
+        except urllib.error.URLError as e:  # it never went out whole; what fails later is no URLError
+            decision["unknown_tokens"] = unknown
+            cause, error, wait = e, RuntimeError(f"connection error: {e.reason}"), 2 ** (attempt + 1)
+        if attempt == max_retries or time.monotonic() + wait > ends:
+            raise error from cause
+        unknown = decision["unknown_tokens"]
+        time.sleep(wait)
 
 
 def _retry_after(header, attempt):
@@ -409,25 +422,38 @@ def write_telemetry(record, path=None):
 
 
 def _count(usage, name):
-    """One token count from the API's usage; 0 if it is missing or isn't a count."""
+    """One token count from the API's usage, where 100.0 is one too; None if it isn't a count."""
     n = usage.get(name) if isinstance(usage, dict) else None
-    return n if type(n) is int and n > 0 else 0
+    return int(n) if type(n) in (int, float) and n >= 0 and n % 1 == 0 else None
 
 
 def _tokens(usage):
-    """The four token counts of one attempt. The API's input_tokens leaves out the input it wrote
-    to or read from the cache."""
-    return {"in": _count(usage, "input_tokens"), "out": _count(usage, "output_tokens"),
-            "cached": _count(usage, "cache_read_input_tokens"),
-            "cache_written": _count(usage, "cache_creation_input_tokens")}
+    """The four token counts of one attempt, 0 for one the API didn't give. Its input_tokens leaves
+    out the input it wrote to or read from the cache."""
+    return {"in": _count(usage, "input_tokens") or 0, "out": _count(usage, "output_tokens") or 0,
+            "cached": _count(usage, "cache_read_input_tokens") or 0,
+            "cache_written": _count(usage, "cache_creation_input_tokens") or 0}
 
 
-def _other_attempts(usage):
+def _earlier(usage):
     """The attempts before the one that answered: a model that declined, before its fallback. The
     API lists every attempt in usage.iterations, in order; its own counts are the last one's."""
     attempts = usage.get("iterations") if isinstance(usage, dict) else None
+    return attempts[:-1] if isinstance(attempts, list) else []
+
+
+def _other_attempts(usage):
     return [{"model": a["model"] if isinstance(a.get("model"), str) else None, **_tokens(a)}
-            for a in (attempts[:-1] if isinstance(attempts, list) else []) if isinstance(a, dict)]
+            for a in _earlier(usage) if isinstance(a, dict)]
+
+
+def _says_cost(response):
+    """Whether the answer gives the input and output of every attempt. The cache counts may be missing."""
+    usage = response.get("usage") if isinstance(response, dict) else None
+    return all(isinstance(u, dict) and any(_tokens(u).values()) and None not in (
+        _count(u, "input_tokens"), _count(u, "output_tokens"),
+        *(_count(u, name) for name in ("cache_read_input_tokens", "cache_creation_input_tokens")
+          if u.get(name) is not None)) for u in [usage, *_earlier(usage)])
 
 
 def model_call_record(decision, request, response, latency_ms, outcome="ok",
@@ -436,6 +462,7 @@ def model_call_record(decision, request, response, latency_ms, outcome="ok",
     usage = response.get("usage") if isinstance(response, dict) else None
     tokens = _tokens(usage)
     answered = response.get("model") if isinstance(response, dict) else None
+    tries, unknown = decision.get("tries", 1), decision.get("unknown_tokens", 0)
     return {
         "ts": datetime.now(timezone.utc).isoformat(),
         "record": "model_call",
@@ -457,6 +484,9 @@ def model_call_record(decision, request, response, latency_ms, outcome="ok",
         "batch": False,  # how it was sent: call_model() has no Batch API path yet
         "batch_requested": decision["batch"],
         "latency_ms": latency_ms,
+        **({"tries": tries} if tries > 1 else {}),
+        "cost_unknown": unknown > 0,
+        "unknown_tokens": unknown,
         # null until later phases compute them (spec: telemetry_spec.md).
         "cost_usd": None,
         "confidence": None,
@@ -526,9 +556,10 @@ def top_tier_share(path=None):
 
 def call_tokens(rec):
     """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and
-    output, of every attempt."""
-    return sum(tokens.get(kind) or 0 for tokens in (rec.get("tokens") or {}, *(rec.get("other_attempts") or ()))
-               for kind in ("in", "out", "cached", "cache_written"))
+    output, of every attempt, and the max_tokens of a try whose cost is unknown."""
+    return (rec.get("unknown_tokens") or 0) + sum(
+        tokens.get(kind) or 0 for tokens in (rec.get("tokens") or {}, *(rec.get("other_attempts") or ()))
+        for kind in ("in", "out", "cached", "cache_written"))
 
 
 def tokens_used_today(project, path=None):
@@ -704,6 +735,13 @@ def complete(request, policy):
             _log_private(decision, repr(e))
             response = {"error": "model call failed; the gateway's own log has the details"}
     latency_ms = int((time.monotonic() - start) * 1000)
+    unknown = decision.get("unknown_tokens")
+    if unknown:
+        decision["alerts"].append("cost_unknown:may_have_been_charged,asking_again_can_cost_twice")
+        _log_private(decision, f"the API didn't say what this call cost; {unknown} tokens count toward "
+                               "the daily ceiling for it")
+        if outcome == "failed":
+            response["error"] += "; it may have been paid for, and asking again can cost twice"
     record = model_call_record(decision, request, response, latency_ms, outcome,
                                decision.get("escalation_trigger"))
     if outcome == "ok" and not request.get("dry_run"):
@@ -712,8 +750,6 @@ def complete(request, policy):
         if "content_filter" in found:
             response = {"error": "the content filter withheld the answer; the call was made and paid for"}
         flags += [f for f in found if f not in flags]
-        if not any(record["tokens"].values()):
-            _log_private(decision, "the API gave no token counts, so the daily ceiling can't count this call")
     record["guardrail_flags"] = flags or ["none"]
     try:
         write_telemetry(record)

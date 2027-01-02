@@ -34,7 +34,8 @@ OK = {"model": "claude-haiku-4-5", "content": [{"type": "text", "text": "PAID"}]
 
 
 class StandIn(BaseHTTPRequestHandler):
-    """Gives the server's next reply, (status, headers, body); the last one over and over."""
+    """Gives the server's next reply, (status, headers, body); the last one over and over. Without a
+    status it hangs up."""
 
     def answer(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -42,9 +43,11 @@ class StandIn(BaseHTTPRequestHandler):
         replies = self.server.replies
         status, headers, body = replies.pop(0) if len(replies) > 1 else replies[0]
         threading.Event().wait(self.server.delay)
-        body = json.dumps(body).encode()
+        if not status:
+            return
+        body = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
-        for name, value in {**headers, "Content-Length": str(len(body))}.items():
+        for name, value in {"Content-Length": str(len(body)), **headers}.items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
@@ -249,6 +252,92 @@ class RetryTests(CallsTestCase):
                 self.assertEqual(response, OK)
                 self.assertEqual([c.args for c in sleep.call_args_list], [(wait,)])
 
+    def test_no_try_starts_after_the_time_for_retries(self):
+        self.assertEqual(gateway.RETRY_SECONDS, 180)  # as the README says
+        self.api.replies = [(429, {"Retry-After": "50"}, {})]
+        for seconds, tries in ((49, 1), (51, 2), (101, 3)):  # the clock moves only while we wait
+            with self.subTest(seconds=seconds):
+                self.api.seen.clear()
+                waits = []
+                clock = mock.Mock(monotonic=lambda: sum(waits), sleep=waits.append)
+                with mock.patch.object(gateway, "RETRY_SECONDS", seconds), mock.patch.object(gateway, "time", clock):
+                    _, response = self.complete()
+                self.assertEqual((len(self.api.seen), response), (tries, {"error": "the model API answered HTTP 429"}))
+
+
+class CostUnknownTests(CallsTestCase):
+    """A call that was sent and came back without whole token counts may have been charged."""
+    WARNING = "; it may have been paid for, and asking again can cost twice"
+
+    def send(self, *replies, **request):
+        """The record and the response, after a check that everything says the same of the cost."""
+        self.api.seen.clear()
+        self.api.replies = list(replies) or [(200, {}, OK)]
+        before = gateway.tokens_used_today("consulting")
+        with mock.patch.object(gateway.time, "sleep"):
+            decision, response = self.complete(project="consulting", max_tokens=100, **request)
+        record = self.records()[-1]
+        unknown = record["unknown_tokens"]
+        self.assertIs(record["cost_unknown"], unknown > 0)
+        self.assertEqual(gateway.tokens_used_today("consulting") - before, unknown + sum(
+            n for tokens in (record["tokens"], *record["other_attempts"]) for n in tokens.values() if type(n) is int))
+        self.assertEqual(decision["alerts"],
+                         ["cost_unknown:may_have_been_charged,asking_again_can_cost_twice"] * (unknown > 0))
+        self.assertEqual(record.get("tries", 1), max(1, len(self.api.seen)))
+        if record["outcome"] == "failed":
+            self.assertEqual(response["error"].endswith(self.WARNING), unknown > 0)
+        return record, response
+
+    def test_a_timeout_after_sending_is_never_tried_again_and_may_have_been_charged(self):
+        self.api.delay, self.api.handle_error = 0.5, lambda *_: None  # the stand-in writes to a closed connection
+        with mock.patch.object(gateway, "_open", lambda request, timeout, real=gateway._open: real(request, timeout=0.1)):
+            record, _ = self.send()
+        self.assertEqual((len(self.api.seen), record["outcome"], record["unknown_tokens"]), (1, "failed", 100))
+
+    def test_a_connection_lost_after_sending_or_an_answer_cut_short_is_not_tried_again_either(self):
+        for reply in ((None, {}, {}), (200, {"Content-Length": "999"}, OK), (200, {}, b"<html>"), (200, {}, b"")):
+            with self.subTest(reply=reply):
+                record, _ = self.send(reply)
+                self.assertEqual((len(self.api.seen), record["outcome"], record["unknown_tokens"]), (1, "failed", 100))
+
+    def test_an_answer_without_whole_counts_is_handed_over_and_may_have_cost_more(self):
+        whole = OK["usage"]
+        for usage in (None, {}, "x", {"input_tokens": 30}, {"output_tokens": 12}, {**whole, "output_tokens": 12.5},
+                      {**whole, "input_tokens": "30"}, {"input_tokens": 0, "output_tokens": 0},
+                      {**whole, "cache_read_input_tokens": -1}, {**whole, "iterations": [{"input_tokens": 5}, {}]}):
+            with self.subTest(usage=usage):
+                record, response = self.send((200, {}, {**OK, "usage": usage}))
+                self.assertEqual((record["outcome"], record["unknown_tokens"], response["content"]),
+                                 ("ok", 100, OK["content"]))
+
+    def test_whole_counts_leave_nothing_unknown(self):
+        for more in ({}, {"input_tokens": 30.0, "output_tokens": 12.0}, {"cache_read_input_tokens": None},
+                     {"iterations": [{"input_tokens": 5, "output_tokens": 0}, {}]}):
+            with self.subTest(more=more):
+                record, _ = self.send((200, {}, {**OK, "usage": {**OK["usage"], **more}}))
+                self.assertEqual((record["unknown_tokens"], record["tokens"]["in"], repr(record["tokens"]["out"])),
+                                 (0, 30, "12"))
+
+    def test_each_try_counts_unless_the_api_refused_it(self):
+        ok, refused, broken = (200, {}, OK), (429, {}, {}), (500, {}, {})
+        for replies, tries, unknown in (((refused,), 3, 0), ((refused, ok), 2, 0), ((broken,), 3, 300),
+                                        (((529, {}, {}), ok), 2, 0),
+                                        ((broken, ok), 2, 100), ((broken, refused, ok), 3, 100),
+                                        (((400, {}, {}),), 1, 0), ((ok,), 1, 0)):
+            with self.subTest(replies=replies):
+                record, _ = self.send(*replies)
+                self.assertEqual((record.get("tries"), record["unknown_tokens"]), (tries if tries > 1 else None, unknown))
+
+    def test_a_call_that_never_went_out_cost_nothing(self):
+        with mock.patch.object(gateway, "API_URL", "http://127.0.0.1:1/"), mock.patch.object(gateway.time, "sleep"):
+            _, response = self.complete()
+        self.assertEqual((self.records()[0]["tries"], self.records()[0]["cost_unknown"]), (3, False))
+        self.assertNotIn("paid", response["error"])
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            self.assertNotIn("paid", self.complete()[1]["error"])
+        self.complete(dry_run=True)
+        self.assertEqual([(r["cost_unknown"], r.get("tries")) for r in self.records()[1:]], [(False, None)] * 2)
+
 
 class RedirectTests(CallsTestCase):
     def test_a_redirect_is_refused_and_the_key_goes_nowhere_else(self):
@@ -260,7 +349,8 @@ class RedirectTests(CallsTestCase):
                     self.api.replies = [(status, {"Location": target}, {"echo": KEY})]
                     _, response = self.complete()
                     self.assertEqual(response, {"error": f"the model API answered HTTP {status}, a redirect; the gateway "
-                                                         "follows none, because it would pass the API key on"})
+                                                         "follows none, because it would pass the API key on; it may "
+                                                         "have been paid for, and asking again can cost twice"})
                     self.assertEqual(len(self.api.seen), 1)  # not followed, not tried again
                     self.assertEqual(self.api.seen[0]["X-Api-Key"], KEY)
                     self.assertEqual(elsewhere.seen, [])
@@ -314,10 +404,7 @@ class OtherAttemptTests(CallsTestCase):
             self.assertEqual(self.logged(iterations=odd)["other_attempts"], [])
         self.assertEqual(self.logged(None, {"model": [1], "input_tokens": "9"}, self.ANSWERED)["other_attempts"],
                          [{"model": None, **none}])
-        self.assertEqual({r["outcome"] for r in self.records()}, {"ok"})
-        self.assertEqual(self.stderr.getvalue(), "")
-        self.logged(self.DECLINED, self.ANSWERED, input_tokens=None, output_tokens=None)
-        self.assertIn("no token counts", self.stderr.getvalue())
+        self.assertEqual([(r["outcome"], r["cost_unknown"]) for r in self.records()], [("ok", False)] * 4 + [("ok", True)])
 
 
 class LogLineTests(CallsTestCase):
@@ -353,7 +440,7 @@ class PracticeRunTests(CallsTestCase):
         for _ in range(3):
             self.complete(task_type="strategy", dry_run=True)
         self.assertIsNone(gateway.top_tier_share())
-        self.assertEqual(self.complete(task_type="strategy", dry_run=True)[0]["alerts"], [])
+        self.assertEqual(self.complete(task_type="strategy", dry_run=True)[0]["alerts"], ["no_project"])
         self.complete()
         self.assertEqual(gateway.top_tier_share(), 0)
         self.complete(task_type="strategy")

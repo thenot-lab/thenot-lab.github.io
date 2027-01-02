@@ -105,10 +105,14 @@ How a scan flows through the model tiers (see `routing/routing_policy.md`):
 1. **Scan** — Guardian's zero-dependency engine produces raw findings (no LLM).
    Evidence is the file, line, rule and matched construct, never the source line,
    so a secret in the code stays out of the report and out of every later step.
+   A name is shown from its keyword on (`PASSWORD` for `DB_PASSWORD`), because what
+   stands before it can't be told from a secret. A rule that matches a line more than
+   once says how often (`2 found: PASSWORD = ***, TOKEN = ***`).
    File and folder names are shown as they are. The report lists what was read and
    what was skipped, by kind (`scan_coverage`). Links leading outside the folder
    and links to folders are skipped, and a line is read up to 10,000 characters.
-   With nothing to read, the scan fails instead of reporting.
+   With nothing to read, the scan fails instead of reporting. The report's `assumptions`
+   say what is looked for.
 2. **Triage** → Haiku (cheap, high volume).
 3. **STRIDE classification** → Sonnet (schema-bound structured output).
 4. **Semantic analysis + exploit-chain reasoning** → Opus (deep work).
@@ -124,9 +128,10 @@ In steps 2 to 5 a model sees each finding's rule, place and construct, with the
 scanner's rating and the earlier notes, never the source. It only adds notes, one
 per finding and step, each to a finding it names by id. It can't remove or add a
 finding, and a confidence it suggests stands beside the scanner's own. A note's
-text is the model's own words, cut at 2,000 characters. Findings a model step left
-out are listed in `not_reviewed`, and `model_steps` says what each step did and,
-if it failed, the kind of error.
+text is the model's own words, cut at 2,000 characters. Each step asks its model once,
+because a repeated call can cost twice, and not at all when there are no findings.
+Findings a model step left out are listed in `not_reviewed`, and `model_steps` says what
+each step did and, if it failed, the kind of error.
 
 ## Eli OS self-defense (protocol turned inward)
 

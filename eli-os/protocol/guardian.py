@@ -8,7 +8,8 @@ flow over the Phase 3 task graph:
                   -> semantic analysis (opus) -> contested verdict (top, cond.)
                   -> assemble report (sonnet)
 
-Output is the brain-stack `net_sec_hardening` schema. Every finding carries
+Output is the brain-stack `net_sec_hardening` schema, less the fields a scan can't fill
+(attacker_profile, home_executable, control_tradeoffs). Every finding carries
 evidence (file:line + rule); every remediation is tagged with its protocol
 phase and the report's coverage spans prevent/detect/respond/recover. The
 structural pipeline runs fully offline (stdlib only); pass a gateway-backed
@@ -35,6 +36,7 @@ PLAYBOOK_DIR = HERE / "playbooks"
 # positive) — these drive the top-tier escalation.
 # `shows` is the evidence text, filled with the regex's first group. The line
 # itself is never copied: any line can hold a secret, whichever rule it matches.
+# So a name is shown from its keyword on: what stands before it can be a secret too.
 # Each regex must stay linear on a hostile line: no unbounded run may cross a
 # place where the same regex could start again. `then` is looked for after it.
 RULES = [
@@ -50,7 +52,7 @@ RULES = [
      "threat": "Weak hash for security-sensitive data", "confidence": 0.55,
      "contested": True},
     {"id": "hardcoded-secret",
-     "re": r"(?i)(password|secret|api_key|token)\s*=\s*['\"][^'\"]{6,}['\"]",
+     "re": r"(?i)(password|secret|api_key|token)(?=\s*=\s*['\"][^'\"]{6,}['\"])",
      "shows": "{} = ***", "stride": "I",
      "threat": "Hardcoded credential", "confidence": 0.7},
     {"id": "sql-fstring", "re": r"(?i)(select|insert|update|delete)\b",
@@ -128,14 +130,17 @@ def scan(target_dir):
     findings, skipped, files_read, lines_read = [], Counter(), 0, 0
     for path in _python_files(target, skipped):
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_bytes().decode("utf-8", "replace")
         except OSError:
             skipped["files that can't be read"] += 1
             continue
         if "\0" in text:  # UTF-16 or binary: no rule could match, so it would look clean
             skipped["files that are not plain text"] += 1
             continue
-        lines = text.splitlines()
+        # Only "\n" ends a line, as in grep and git: a form feed or a U+2028 shifts no number.
+        lines = [line.removesuffix("\r") for line in text.split("\n")]
+        if not lines[-1]:
+            lines.pop()  # the end of the last line, not a line of its own
         files_read += 1
         lines_read += len(lines)
         rel = path.relative_to(target)
@@ -144,9 +149,14 @@ def scan(target_dir):
                 skipped[f"ends of lines over {MAX_LINE} characters"] += 1
                 line = line[:MAX_LINE]
             for rule in RULES:
-                m = re.search(rule["re"], line)
-                if not m or ("then" in rule and not re.search(rule["then"], line[m.end():])):
+                found = list(re.finditer(rule["re"], line))
+                if "then" in rule:
+                    found = [m for m in found[:1] if re.search(rule["then"], line[m.end():])]
+                if not found:
                     continue
+                shown = ", ".join(dict.fromkeys(rule["shows"].format(m.group(1)) for m in found))
+                if len(found) > 1:
+                    shown = f"{len(found)} found: {shown}"
                 findings.append({
                     "id": f"{rule['id']}:{rel}:{lineno}",
                     "rule": rule["id"],
@@ -156,7 +166,7 @@ def scan(target_dir):
                     "threat": rule["threat"],
                     "confidence": rule["confidence"],
                     "contested": rule.get("contested", False),
-                    "evidence": f"{rel}:{lineno}: {rule['shows'].format(m.group(1))}",
+                    "evidence": f"{rel}:{lineno}: {shown}",
                 })
     coverage = {"files_read": files_read, "lines_read": lines_read, "skipped": dict(skipped)}
     if not lines_read:
@@ -196,7 +206,6 @@ RULE_INCIDENT = {
 # Pipeline stages (task-graph executors). Each stage passes on a copy of the
 # findings; a model_fn, if supplied, adds its notes to them.
 # --------------------------------------------------------------------------- #
-MODEL_TRIES = 3  # a failed call is repeated, as the task graph does with a failed node
 MAX_NOTE = 2_000  # characters; a longer note is cut, and says so
 NEEDS_VERDICT = "needs a verdict"
 
@@ -212,7 +221,8 @@ def _stage(tier, name, source, model_fn, steps):
 
 
 def _ask_model(model_fn, tier, name, findings):
-    """Call model_fn(tier, stage, findings) and add its notes to the findings.
+    """Call model_fn(tier, stage, findings) once and add its notes to the findings. A call can
+    cost money, so it isn't repeated here, and with no findings none is made.
 
     It gets a copy, and replies with a list of
     {"id": a finding's id, "note": text, "confidence": 0 to 1, "verdict":
@@ -220,18 +230,18 @@ def _ask_model(model_fn, tier, name, findings):
     only at the verdict stage. Notes stand beside what the scanner found: no
     reply removes a finding, adds one or changes its confidence. Returns what
     the step did, with the findings it left out."""
-    notes, ignored, error = {}, 0, None
-    for _ in range(MODEL_TRIES):
+    notes, ignored, error, status = {}, 0, None, "done"
+    if not findings:
+        status = "no findings, so no model was asked"
+    else:
         try:
             reply = model_fn(tier, name, copy.deepcopy(findings))
             if isinstance(reply, list):
                 notes, ignored = _read_notes(reply, findings)
-                error = None
             else:
-                error = "the reply was not a list"
-            break
+                status, error = "failed", "the reply was not a list"
         except Exception as e:  # noqa: BLE001 — the scanner's findings stand without the model
-            error = _reason(e)
+            status, error = "failed", _reason(e)
     for f in findings:
         if f["id"] in notes:
             note = {"stage": name, "tier": tier, **notes[f["id"]]}
@@ -240,7 +250,7 @@ def _ask_model(model_fn, tier, name, findings):
                 f["verdict"] = note["verdict"]
     # The verdict stage owes an answer only on the findings that wait for one.
     due = [f for f in findings if "verdict" in f] or findings
-    return {"stage": name, "tier": tier, "status": "done" if error is None else "failed",
+    return {"stage": name, "tier": tier, "status": status,
             "error": error, "ignored_replies": ignored,
             "not_reviewed": [f["id"] for f in due
                              if f["id"] not in notes or f.get("verdict") == NEEDS_VERDICT]}
@@ -321,7 +331,7 @@ def _assemble(coverage_read, playbooks, steps):
             pb = playbooks.get(incident) or _generic_playbook(incident, f)
             threat_model.append({
                 "asset": f["file"], "stride": f["stride"],
-                "threat": f["threat"], "attacker_profile": "remote/unauth (home-scale)",
+                "threat": f["threat"],
                 "evidence": f["evidence"], "confidence": f["confidence"],
                 "id": f["id"], **{k: f[k] for k in ("verdict", "model_notes") if k in f},
             })
@@ -333,7 +343,7 @@ def _assemble(coverage_read, playbooks, steps):
             for h in pb["harden"]:
                 hardening.append({
                     "change": h["change"], "closes": [f["threat"]],
-                    "phase": h["phase"], "home_executable": True,
+                    "phase": h["phase"],
                     "evidence": f["evidence"],
                 })
                 coverage[h["phase"]].append(f"{f['id']}: {h['change']}")
@@ -356,9 +366,10 @@ def _assemble(coverage_read, playbooks, steps):
                          if any(f["stride"] == "E" for f in findings) else [],
             "remediation_playbooks": playbook_refs,
             "hardening_baseline": hardening,
-            "control_tradeoffs": "fix-in-place preferred; all changes home-executable",
             "coverage": coverage,
-            "assumptions": ["static scan only; no runtime reachability proof"],
+            "assumptions": ["static scan only; no runtime reachability proof",
+                            "looked for, by fixed patterns on single lines only: "
+                            f"{'; '.join(r['threat'] for r in RULES)}. Anything else is not reported"],
             "open_questions": [] if findings else [
                 f"no findings — confirm scan scope: {_coverage_text(coverage_read)}"],
             # True only once the top tier has ruled on every finding sent to it.
