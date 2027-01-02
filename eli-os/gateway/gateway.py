@@ -113,8 +113,9 @@ def classify(request, policy):
     for field in ("project", "task_type"):
         if not isinstance(request.get(field), (str, type(None))):
             raise CallerError(f"{field} must be text")
-    if not isinstance(request.get("request_id"), (str, int, float, type(None))):
-        raise CallerError("request_id must be text or a number")
+    for field in ("request_id", "session_id", "task_id", "node_id"):  # all four go into the log
+        if not isinstance(request.get(field), (str, int, float, type(None))):
+            raise CallerError(f"{field} must be text or a number")
     flags = request.get("risk_flags") or []
     if isinstance(flags, dict):  # {"flag": true}: one that is false is not raised
         flags = [f for f, on in flags.items() if on]
@@ -134,7 +135,7 @@ def classify(request, policy):
         "project": project_key(project),
         "task_type": request.get("task_type"),
         "risk_flags": [flag_name(f) for f in flags],
-        "interactive": request.get("interactive", True),
+        "interactive": bool(request.get("interactive", True)),
         "input_length": len(text),
     }
     if not features["task_type"]:
@@ -423,10 +424,25 @@ def write_telemetry(record, path=None):
             f.write(line.encode())
 
 
+def _reply_text(obj):
+    """A reply as JSON. An answer of the API that is nested too deep to write is left out; its text,
+    which was paid for, is not."""
+    try:
+        return json.dumps(obj, indent=2)
+    except RecursionError:
+        return json.dumps({**obj, "response": {"error": "nested too deep to pass on"}}, indent=2)
+
+
+def _is_count(n):
+    """Whether n can be a number of tokens. One past a trillion is a broken line or answer, and adding
+    it up would spoil the day's total or raise. NaN is none either."""
+    return type(n) in (int, float) and 0 <= n <= 10 ** 12
+
+
 def _count(usage, name):
     """One token count from the API's usage, where 100.0 is one too; None if it isn't a count."""
     n = usage.get(name) if isinstance(usage, dict) else None
-    return int(n) if type(n) in (int, float) and n >= 0 and n % 1 == 0 else None
+    return int(n) if _is_count(n) and n % 1 == 0 else None
 
 
 def _tokens(usage):
@@ -518,8 +534,12 @@ def gate_record(request_id, principal, kind, action, decision_str,
 
 def _log_line(line):
     """One line of the log, as observability/dashboard.py reads it too: a broken byte spoils its own
-    character and not the record, and a byte order mark is skipped. ValueError if it isn't JSON."""
-    return json.loads(line.decode("utf-8-sig", "replace"))
+    character and not the record, and a byte order mark is skipped. ValueError if it isn't JSON, or
+    is nested too deep to read."""
+    try:
+        return json.loads(line.decode("utf-8-sig", "replace"))
+    except RecursionError:
+        raise ValueError("nested too deep") from None
 
 
 def top_tier_share(path=None):
@@ -558,10 +578,12 @@ def top_tier_share(path=None):
 
 def call_tokens(rec):
     """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and
-    output, of every attempt, and the max_tokens of a try whose cost is unknown."""
-    return (rec.get("unknown_tokens") or 0) + sum(
+    output, of every attempt, and the max_tokens of a try whose cost is unknown. One that isn't a
+    count adds nothing, and the others still do."""
+    counts = [rec.get("unknown_tokens") or 0] + [
         tokens.get(kind) or 0 for tokens in (rec.get("tokens") or {}, *(rec.get("other_attempts") or ()))
-        for kind in ("in", "out", "cached", "cache_written"))
+        for kind in ("in", "out", "cached", "cache_written")]
+    return sum(filter(_is_count, counts))
 
 
 def tokens_used_today(project, path=None):
@@ -590,7 +612,7 @@ def tokens_used_today(project, path=None):
                 offset += len(line)
                 try:
                     rec = _log_line(line)
-                    if rec["record"] == "model_call" and rec["ts"][:10] == day and not rec.get("dry_run"):
+                    if rec["record"] == "model_call" and rec["ts"][:10] == day and rec.get("dry_run") is not True:
                         used[project_key(rec["project"])] += call_tokens(rec)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # a broken line, or one that isn't a record
@@ -792,7 +814,7 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(_RequestReader(self.connection))
 
     def _reply(self, code, obj):
-        body = json.dumps(obj, indent=2).encode()
+        body = _reply_text(obj).encode()
         self.connection.settimeout(READ_SECONDS)  # the reply's own, however long the model took
         try:
             self.send_response(code)
@@ -881,7 +903,7 @@ class Handler(BaseHTTPRequestHandler):
         """The status and the JSON for a POST that may go on."""
         try:
             request = json.loads(body or b"{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             raise CallerError("invalid JSON") from None
         if self.path == "/route":
             decision = route(request, self.policy)  # route-only: no telemetry
@@ -925,9 +947,7 @@ def main(argv):
     elif len(argv) >= 3 and argv[1] == "complete":
         request = json.loads(argv[2])
         decision, response = complete(request, policy)
-        print(json.dumps({"decision": decision, "response": response,
-                          "text": extract_text(response)},
-                         indent=2))
+        print(_reply_text({"decision": decision, "response": response, "text": extract_text(response)}))
     else:
         print(__doc__)
         return 1

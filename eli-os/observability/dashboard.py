@@ -8,6 +8,7 @@ this is the "cost pricing lands with the utilization work" that lets the
 telemetry cost_usd field move from null to a number. Stdlib only.
 """
 
+import contextlib
 import html
 import json
 import re
@@ -29,15 +30,46 @@ TOP_TIER_ALERT = 0.15
 CACHE_HIT_FLOOR = 0.70
 
 
+TEXT_FIELDS = ("ts", "record", "project", "tier", "model", "model_answered", "route_reason",
+               "escalation_trigger", "outcome", "kind", "decision")
+YES_NO_FIELDS = ("dry_run", "cache_hit", "escalated", "cost_unknown")
+TOKEN_FIELDS = ("in", "out", "cached", "cache_written")
+
+
+def _count_or_none(value):  # the gateway's _is_count(), so both leave out the same counts
+    return value is None or (type(value) in (int, float) and 0 <= value <= 10 ** 12)
+
+
+def is_record(record):
+    """Whether every field this page and the review read is of the kind telemetry_spec.md gives it.
+    One that isn't would stop the whole page, so the line is left out and counted."""
+    if not isinstance(record, dict) or not all(
+            isinstance(record.get(field), (str, type(None))) for field in TEXT_FIELDS) or isinstance(
+            record.get("principal"), (list, dict)) or not all(
+            isinstance(record.get(field), (bool, type(None))) for field in YES_NO_FIELDS):
+        return False
+    tokens = {} if record.get("tokens") is None else record["tokens"]
+    others = [] if record.get("other_attempts") is None else record["other_attempts"]
+    return (isinstance(others, list) and _count_or_none(record.get("unknown_tokens"))
+            and all(isinstance(attempt, dict) and isinstance(attempt.get("model"), (str, type(None)))
+                    and all(_count_or_none(attempt.get(field)) for field in TOKEN_FIELDS)
+                    for attempt in (tokens, *others)))
+
+
 def load_records(path):
-    records = []
+    records, unusable = [], 0
     for line in Path(path).read_bytes().split(b"\n"):
         try:  # as the gateway reads it: a broken byte spoils its own character, not the record
             record = json.loads(line.decode("utf-8-sig", "replace"))
-        except ValueError:
-            continue
-        if isinstance(record, dict) and isinstance(record.get("project"), (str, type(None))):
+        except (ValueError, RecursionError):  # RecursionError: nested too deep to read
+            record = None
+        if is_record(record):
             records.append(record)
+        elif line.strip():
+            unusable += 1
+    if unusable and sys.stderr:
+        with contextlib.suppress(OSError):  # the page matters more than this note
+            print(f"{unusable} line(s) of the log can't be read as records and aren't counted", file=sys.stderr)
     return records
 
 
