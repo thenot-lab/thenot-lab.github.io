@@ -31,7 +31,7 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo, self.core = self.root / "repo" / "eli-os", self.root / "core"
-        for f in ("instance/snapshot.py", "memory/memory.py", "memory/policy_seed.json"):
+        for f in ("instance/snapshot.py", "instance/bootstrap.ps1", "memory/memory.py", "memory/policy_seed.json"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ELI_OS / f, self.repo / f)
         self.old = self.repo / "memory" / "eli_memory.db"
@@ -39,9 +39,12 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.db = self.runtime / "eli_memory.db"
         self.runs, self.host = 0, ""
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith("ELI_") and k != "LOCALAPPDATA"}
-        self.env.update(HOME=str(self.root), USERPROFILE=str(self.root),
+                    if not k.startswith(("ELI_", "GIT_")) and k != "LOCALAPPDATA"}
+        self.env.update(HOME=str(self.root), USERPROFILE=str(self.root), GIT_CONFIG_NOSYSTEM="1",
                         ELI_CORE=str(self.core), ELI_RUNTIME=str(self.runtime))
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                      "commit", "-q", "--allow-empty", "-m", "start"]):
+            subprocess.run(["git", *args], cwd=self.repo.parent, env=self.env, check=True)
 
     def python(self, folder, code, *args):
         return subprocess.run([sys.executable, "-c", code, *args], cwd=self.repo / folder,
@@ -300,11 +303,11 @@ class BackupFindsMemoryTests(unittest.TestCase):
                 named = self.snapshot()[0]["dbs"]
                 self.assertEqual(len(named), 2)
                 self.assertLessEqual(set(named), set(self.saved("state")))
-        for prefix in ("eli_memory-other-2", "eli_memory-box-2", "eli_memory-box-other-2", "eli_memory-box-box-2"):
+        for prefix in ("eli_memory-other_", "eli_memory-box_", "eli_memory-box-other_", "eli_memory-box-box_"):
             self.assertEqual(len(self.saved("state", f"state-{prefix}")), 5, prefix)
 
     def test_the_largest_backup_outlives_a_week_of_small_ones(self):
-        self.remember("years of memory " * 5000)
+        self.remember("years of memory " * 1800)
         (self.runtime / "telemetry.jsonl").write_text("{}\n" * 1000)
         for _ in range(6):
             self.snapshot()
@@ -315,7 +318,7 @@ class BackupFindsMemoryTests(unittest.TestCase):
             self.remember(f"day {day}")
             self.snapshot()
         self.assertEqual(len(self.saved("state")), 6)
-        self.assertEqual(self.texts(self.core / "state" / big), ["years of memory " * 5000])
+        self.assertEqual(self.texts(self.core / "state" / big), ["years of memory " * 1800])
         self.assertEqual(len(self.saved("telemetry")), 5)
 
     def test_the_command_for_a_new_machine_works_as_written(self):
@@ -418,9 +421,11 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.link(self.db, self.old)
         self.remember("the other way round", then="os._exit(0)")  # its live log is in the old place
         con = sqlite3.connect(self.db)
+        self.addCleanup(con.close)
         con.execute("SELECT * FROM long_term").fetchall()  # in use, so the log outlives the snapshot
         out, _ = self.snapshot()
-        self.assertTrue(Path(f"{self.old}-wal").stat().st_size)
+        logs = [Path(f"{p}-wal") for p in (self.old, self.db)]  # Windows keeps it beside the link
+        self.assertTrue(any(p.exists() and p.stat().st_size for p in logs))
         con.close()
         self.assertEqual(self.texts(self.core / "state" / out["dbs"][0]),
                          ["new place", "through the link", "the other way round"])

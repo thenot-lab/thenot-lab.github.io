@@ -25,7 +25,10 @@ class RestoreTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.core, self.runtime = Path(tmp.name) / "core", Path(tmp.name) / "runtime"
         self.runtime.mkdir()
-        self.live = self.runtime / "mem.db"
+        self.live, self.repo = self.runtime / "mem.db", Path(tmp.name) / "repo"
+        for args in (["init", "-q", str(self.repo)], ["-C", str(self.repo), "-c", "user.name=t", "-c",
+                     "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "start"]):
+            subprocess.run(["git", *args], env={**os.environ, "HOME": tmp.name}, check=True)
 
     def run_tool(self, *args, ok=True):
         env = {**os.environ, "ELI_CORE": str(self.core), "ELI_RUNTIME": str(self.runtime),
@@ -52,7 +55,7 @@ class RestoreTests(unittest.TestCase):
 
     def backup(self, *rows):
         self.add(*rows)
-        self.run_tool("snapshot", "--repo", str(self.runtime))
+        self.run_tool("snapshot", "--repo", str(self.repo))
 
     def crash(self):
         """Leave the -wal and -shm files a killed process leaves."""
@@ -120,7 +123,7 @@ class RestoreTests(unittest.TestCase):
         con.execute("INSERT INTO t VALUES ('odd')")
         con.commit()
         con.close()
-        self.run_tool("snapshot", "--repo", str(self.runtime))
+        self.run_tool("snapshot", "--repo", str(self.repo))
         self.live.unlink()
         self.run_tool("restore")
         self.assertEqual(self.rows(), ["odd"])

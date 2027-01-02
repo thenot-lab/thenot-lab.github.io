@@ -121,13 +121,13 @@ guardrails gate → dashboard + feedback review over the shared telemetry log.
 | Phase | Module(s) | Tests |
 |-------|-----------|-------|
 | 1 | `gateway/gateway.py` | 128 |
-| 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 14 |
+| 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 23 |
 | 3 | `orchestration/task_graph.py` | 16 |
 | 4 | `protocol/guardian.py` + `playbooks/` | 53 |
 | 5 | `observability/guardrails.py` | 29 |
 | 6 | `observability/dashboard.py`, `observability/review.py` | 33 |
 | 7 | `deploy/` (launcher, BRA.Y.AI entry, systemd unit) | — (smoke: serve → `/healthz` → telemetry) |
-| 8 | `instance/` (snapshot.py, bootstrap.ps1) | 34 (and smoke: snapshot → wipe → restore → handoff) |
+| 8 | `instance/` (snapshot.py, bootstrap.ps1) | 81 (and smoke: snapshot → wipe → restore → handoff) |
 
 The models are called through the Anthropic Messages API (`gateway.call_model`);
 everything else — routing, memory, orchestration, scanning, guardrails,

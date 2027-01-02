@@ -28,19 +28,80 @@ if (-not $Runtime) { $Runtime = Join-Path $env:LOCALAPPDATA "EliOS" }
 New-Item -ItemType Directory -Path $Runtime -Force | Out-Null
 Write-Host "runtime: $Runtime"
 
-# 3. Get the repo: prefer the bundle in the core (survives GitHub outages and
-#    auth loss); fall back to GitHub if no bundle exists yet.
+# 3. Get the repo from a bundle in the core (survives GitHub outages and auth loss), or else from
+#    GitHub. Bundles are tried in this order: this machine's, the newest of this host's name, the
+#    newest. That is the order of bundles() in snapshot.py, and the fingerprint is compared as in
+#    check_bundle(): `snapshot.py snapshot` leaves one in the runtime, and a bundle that
+#    doesn't fit it is never used.
+$GitHub = "https://github.com/thenot-lab/thenot-lab.github.io"
 $RepoDir = Join-Path $Runtime "repo"
-$Bundle  = Join-Path $Core "repo\eli.bundle"
-if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
-    if (Test-Path $Bundle) {
-        git clone $Bundle $RepoDir
-    } else {
-        git clone https://github.com/thenot-lab/thenot-lab.github.io $RepoDir
-    }
-} elseif (Test-Path $Bundle) {
-    git -C $RepoDir fetch $Bundle | Out-Null
+$PSNativeCommandUseErrorActionPreference = $false  # git's exit codes are looked at here
+$env:GIT_CEILING_DIRECTORIES = $Runtime            # git never takes a repo further up for this one
+$IsNew = -not (Test-Path -LiteralPath (Join-Path $RepoDir ".git"))
+if ($IsNew -and (Test-Path -LiteralPath $RepoDir) -and (Get-ChildItem -LiteralPath $RepoDir -Force | Select-Object -First 1)) {
+    throw "$RepoDir holds files but no git repo. Nothing was changed. Move it away, then run this again."
 }
+$HostTag = ([System.Net.Dns]::GetHostName().Split(".")[0] -creplace "[^A-Za-z0-9]", "").ToLowerInvariant()
+if (-not $HostTag) { $HostTag = "host" }
+$Id = "$(Get-Content -LiteralPath (Join-Path $Runtime 'machine-id') -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
+$Found = @(Get-ChildItem -LiteralPath (Join-Path $Core "repo") -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -cmatch '^eli(-[^- ().]+)?\.bundle$' } |
+    Sort-Object { $_.Name -eq "eli-${HostTag}_$Id.bundle" }, { $_.Name -match "^eli-${HostTag}[_.]" }, LastWriteTimeUtc, Name -Descending)
+$Used = ""
+foreach ($File in $Found) {
+    $Bundle = $File.FullName
+    $MarkName = "$($File.Name).sha256"
+    $Mark = Join-Path $Runtime $MarkName
+    $Hash = $null
+    try { $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Bundle).Hash } catch { }
+    if (-not $Hash) {
+        Write-Warning "$($File.Name) could not be read: it may be in use, or not synced yet. The next one is tried, and GitHub last."
+        continue
+    }
+    $Made = $null
+    try { $Made = ("$(Get-Content -LiteralPath $Mark -TotalCount 1)".Trim() -split "\s+")[0] } catch { }
+    if (($null -eq $Made) -or ($Made -match "[^ -~]")) {
+        Write-Warning "$($File.Name) not checked: there is no fingerprint that can be read at $Mark. Its SHA-256 is $Hash. Compare it with the one in $MarkName on the machine that made it."
+    } elseif ($Made -eq $Hash) {
+        Write-Host "bundle:  $($File.Name) checked, it fits the fingerprint at $Mark"
+    } else {
+        Write-Warning "$($File.Name) CHANGED: it doesn't fit the fingerprint at $Mark, so it is not used. Its SHA-256 is $Hash. If that is the one in $MarkName on the machine that made it, copy that file to $Mark and run this again."
+        continue
+    }
+    # What a bundle brings goes beside what is here, as bundle/<its name>/<branch>. Nothing there is
+    # removed or replaced, so a branch that was rescued once stays, and is in the next bundle.
+    $Beside = "refs/remotes/bundle/$($File.BaseName)"
+    if ($IsNew) {
+        git clone --origin origin $Bundle $RepoDir
+        if ($LASTEXITCODE) {
+            Write-Warning "$($File.Name) could not be cloned, see git's message above. The next one is tried, and GitHub last."
+            continue
+        }
+        # A clone has one branch of its own. Bring all of them, or the next snapshots would lose them.
+        git -C $RepoDir fetch --no-prune --update-head-ok $Bundle "refs/heads/*:refs/heads/*" "refs/remotes/*:$Beside/*"
+    } else {
+        git -C $RepoDir fetch --no-prune $Bundle "refs/remotes/origin/*:$Beside/origin/*"
+        if ($LASTEXITCODE) {
+            Write-Warning "not every branch that $($File.Name) has from GitHub came out, see git's message above. One that was rewritten there since an earlier run stays as it was here, and nothing needs to be done."
+        }
+        git -C $RepoDir fetch --no-prune $Bundle "refs/heads/*:$Beside/*"
+    }
+    if ($LASTEXITCODE) {
+        Write-Warning "not every branch came out of $Bundle. Keep that file, and see git's message above. One that was rewritten since an earlier run is rejected: to take it, give the one that is here a branch of its own, remove it with git branch -rd, and run this again."
+    } elseif ($IsNew) {
+        # Not set-url: git would go on saying that GitHub has every branch of the bundle.
+        git -C $RepoDir remote remove origin
+        git -C $RepoDir remote add origin $GitHub
+    }
+    $Used = $File.Name
+    break
+}
+if ($IsNew -and (-not $Used)) {
+    git clone $GitHub $RepoDir
+    if ($LASTEXITCODE) { throw "There is no repo: no bundle in $Core could be used, and GitHub could not be cloned. See git's messages above." }
+}
+$Rest = @($Found | Where-Object { $_.Name -ne $Used } | ForEach-Object { $_.Name }) -join ", "
+if ($Rest) { Write-Host "bundles not used: $Rest" }
 Write-Host "repo:    $RepoDir"
 
 # 4. Restore newest state snapshots into the runtime. A database already there is kept.

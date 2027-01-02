@@ -70,3 +70,65 @@ jobs:
               print("Missing targets:", *missing, sep="\n  ")
               sys.exit(1)
           PY
+
+  # bootstrap.ps1 and the backups are made for Windows, so they run there too.
+  windows:
+    name: Backups and rebuild on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # a shallow clone can't be backed up
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests (memory and instance)
+        shell: bash
+        run: |
+          for d in eli-os/memory eli-os/instance; do
+            (cd "$d" && python -m unittest discover -v -p 'test_*.py') || failed=1
+          done
+          exit ${failed:-0}
+
+      - name: Lose a machine, rebuild it from the core, run it again
+        if: always()
+        shell: powershell  # 5.1, the one every Windows has
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Check($Ok, $What) { if (-not $Ok) { throw "FAILED: $What" }; Write-Host "ok: $What" }
+          $Core = Join-Path $env:RUNNER_TEMP "the core"
+          $Old = Join-Path $env:RUNNER_TEMP "old machine"
+          $New = Join-Path $env:RUNNER_TEMP "new machine"
+          git checkout -q -B main
+          git branch never-pushed
+          $Sha = git rev-parse HEAD
+          $env:ELI_CORE = $Core
+          $env:ELI_RUNTIME = $Old
+          Set-Location eli-os\memory
+          python -c "import memory; memory.LongTermStore(memory.connect()).write('demo', 'decision', 'kept', 'yes')"
+          Check ($LASTEXITCODE -eq 0) "a memory record was written"
+          Set-Location ..\..
+          python eli-os\instance\snapshot.py snapshot --repo .
+          Check ($LASTEXITCODE -eq 0) "the snapshot is complete"
+          foreach ($Run in 1, 2) {
+              & "$Core\bootstrap.ps1" -Core $Core -Runtime $New
+              Check ((git -C "$New\repo" rev-parse HEAD) -eq $Sha) "run ${Run}: the repo is the one that was saved"
+              Check ((git -C "$New\repo" rev-parse never-pushed) -eq $Sha) "run ${Run}: the unpushed branch is back"
+              Check (Test-Path "$New\eli_memory.db") "run ${Run}: the memory database is back"
+          }
+          $Good = (Get-ChildItem "$Core\repo\*.bundle").FullName
+          [IO.File]::WriteAllBytes("$Core\repo\eli-cut.bundle", [IO.File]::ReadAllBytes($Good)[0..2000])
+          Copy-Item $Good "$Core\repo\eli-busy.bundle"
+          (Get-Item "$Core\repo\eli-cut.bundle").LastWriteTime = (Get-Date).AddMinutes(1)
+          (Get-Item "$Core\repo\eli-busy.bundle").LastWriteTime = (Get-Date).AddMinutes(2)
+          Rename-Item $Good "eli-other.bundle"  # else this host's own comes first
+          $Busy = [IO.File]::Open("$Core\repo\eli-busy.bundle", "Open", "Read", "None")
+          $Third = Join-Path $env:RUNNER_TEMP "third machine"
+          $Said = (& "$Core\bootstrap.ps1" -Core $Core -Runtime $Third 3>&1 6>&1 | Out-String) -replace "\s+", " "
+          $Busy.Close()
+          Write-Host $Said
+          Check ($Said -match "eli-busy.bundle could not be read") "a bundle in use is named"
+          Check ($Said -match "eli-cut.bundle could not be cloned") "a bundle that is cut short is named"
+          Check ((git -C "$Third\repo" rev-parse never-pushed) -eq $Sha) "the next bundle was used"

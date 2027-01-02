@@ -31,9 +31,12 @@ Set via the launcher / unit — never committed (`.gitignore` guards `.env`):
    loads `BrightValley\eli\.env`, points `ELI_TELEMETRY` at
    `brayai\logs\eli_os_telemetry.jsonl`, and serves on 8484. Put
    `ELI_GATEWAY_TOKEN` in that `.env` if anything uses `/complete`. Run it directly
-   to smoke-test before registering.
+   to smoke-test before registering. `BrightValley` is looked for in the profile of
+   the user that runs it; set `BRIGHTVALLEY_ROOT` if it is anywhere else.
 2. **Register the service.** Add the `brayai_service.json` entry to
-   `brayai/config.json` (adapt key names to the installed schema), and add
+   `brayai/config.json` (adapt key names to the installed schema, fill in
+   `<repo-clone>`, and put the full path in place of `%USERPROFILE%` unless the
+   runtime fills that in itself), and add
    this row to `SERVICE_CONFIGS` in the admin skill's `service_control.py`
    so the no-runtime path can manage it too:
 
@@ -56,7 +59,8 @@ or the 8001–8004 service_control range.
 
 ```sh
 sudo cp eli-os-gateway.service /etc/systemd/system/
-# edit WorkingDirectory to where this repo is cloned
+# edit WorkingDirectory to where this repo is cloned. Keep the clone owned by root, outside
+# /home, and readable by every user: the service has a user of its own and only reads it
 sudo install -d -m 700 /etc/eli-os
 printf 'ANTHROPIC_API_KEY=%s\nELI_GATEWAY_TOKEN=%s\n' "$KEY" "$TOKEN" | sudo tee /etc/eli-os/gateway.env >/dev/null
 sudo chmod 600 /etc/eli-os/gateway.env
@@ -64,9 +68,21 @@ sudo systemctl daemon-reload && sudo systemctl enable --now eli-os-gateway
 curl -s http://127.0.0.1:8484/healthz
 ```
 
-The unit is hardened (`ProtectSystem=strict`, `ProtectHome=true`,
-`NoNewPrivileges=true`); telemetry goes to the unit's `StateDirectory`
-(`/var/lib/eli-os/telemetry.jsonl`) — the only writable path it needs.
+The service doesn't run as root: systemd gives it a user of its own (`DynamicUser=yes`),
+no capabilities, internet sockets only, and a read-only system (`ProtectSystem=strict`,
+`ProtectHome=true`, `NoNewPrivileges=true`). Telemetry goes to the unit's
+`StateDirectory` (`/var/lib/eli-os/telemetry.jsonl`), the only lasting place it can
+write; `ELI_RUNTIME` points there too, for code that opens the memory database. Only
+the service and root can read that folder, so run the dashboard on it with `sudo`.
+
+To update an older install:
+
+1. Check that the clone is outside `/home`, owned by root and readable by every user. An
+   older unit ran as root and could use any folder; this one can't, and wouldn't start.
+   If it isn't, move it, for instance to `/opt`, and run `sudo chmod -R a+rX <clone>`.
+2. Copy the new unit and edit `WorkingDirectory` to where the clone is now.
+3. `sudo systemctl daemon-reload && sudo systemctl restart eli-os-gateway`, then the
+   `curl` above. systemd hands the log that is already there to the new user.
 
 ## Acceptance (roadmap Phase 7)
 
