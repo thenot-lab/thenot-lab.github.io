@@ -5,11 +5,14 @@
 Offline by design — no API key, no network (dry_run everywhere).
 """
 
+import copy
+import io
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import gateway
 
@@ -55,6 +58,72 @@ class RoutingTests(unittest.TestCase):
             {"task_type": "chat", "risk_flags": ["high_impact_decision"]}, self.policy)
         self.assertEqual(decision["tier"], "top")
         self.assertIn("risk_flags", decision["route_reason"])
+
+    @mock.patch("sys.stderr", new=io.StringIO())  # "typo" is logged every time
+    def test_every_known_flag_beats_every_project_rule(self):
+        seed = json.loads((Path(gateway.HERE).parent / "memory" / "policy_seed.json").read_text())
+        names = {"high_impact_decision", "security_critical_output",
+                 *seed["policies"]["force_top_tier_review_when"]}
+        self.assertEqual(len(names), 5)
+        for project, overrides in self.policy["project_overrides"].items():
+            for task_type, value in overrides.items():
+                for flag in names:
+                    with self.subTest(project=project, task_type=task_type, flag=flag):
+                        decision = gateway.route({"project": project, "task_type": task_type,
+                                                  "risk_flags": ["typo", flag]}, self.policy)
+                        self.assertEqual(decision["tier"], "top")
+                        self.assertIn("rule:risk_flags", decision["route_reason"])
+                        rule = gateway._resolve_override(value)  # only the tier is overruled
+                        self.assertEqual(decision["batch"], rule["batch"])
+                        self.assertEqual(decision["workflow"], rule["workflow"])
+
+    def test_the_flag_rule_says_where_flagged_work_goes(self):
+        policy = copy.deepcopy(self.policy)
+        rule = next(r for r in policy["rules"] if r["match"].get("risk_flags"))
+        rule["route"] = "opus"
+        decision = gateway.route({"task_type": "chat", "risk_flags": ["high_impact_decision"]}, policy)
+        self.assertEqual(decision["tier"], "opus")
+
+    def test_an_override_that_names_no_tier_is_not_a_route(self):
+        decision = gateway.route({"project": "companionbot", "task_type": "top_tier_access"}, self.policy)
+        self.assertEqual((decision["tier"], decision["route_reason"]), ("sonnet", "rule:default"))
+
+    def test_every_alias_leads_to_a_flag_a_rule_knows(self):
+        known = {f for r in self.policy["rules"] for f in r["match"].get("risk_flags", [])}
+        self.assertLessEqual(set(self.policy["risk_flag_aliases"].values()), known)
+
+    def test_an_unknown_flag_is_reported_and_changes_nothing_else(self):
+        request = {"project": "companionbot", "task_type": "persona_chat", "request_id": "r"}
+        with mock.patch("sys.stderr", new=io.StringIO()) as log:
+            flagged = gateway.route({**request, "risk_flags": ["security_critcal"]}, self.policy)
+        self.assertEqual(flagged["alerts"], ["unknown_risk_flags:['security_critcal']"])
+        self.assertIn("security_critcal", log.getvalue())
+        plain = gateway.route(request, self.policy)
+        self.assertEqual((flagged["tier"], flagged["route_reason"]),
+                         (plain["tier"], plain["route_reason"]))
+        self.assertEqual(plain["alerts"], [])
+
+    def test_an_easy_misspelling_of_a_flag_still_counts(self):
+        request = {"project": "companionbot", "task_type": "persona_chat"}
+        for flag in ("High-Impact-Decision", " high_impact_decision\n", "DECISION_IS_HIGH_IMPACT",
+                     "output-is-security-critical", "action-is_irreversible-and-external"):
+            with self.subTest(flag=flag):
+                decision = gateway.route({**request, "risk_flags": [flag]}, self.policy)
+                self.assertEqual((decision["tier"], decision["alerts"]), ("top", []))
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            decision = gateway.route({**request, "risk_flags": ["High-Impct "]}, self.policy)
+        self.assertEqual(decision["alerts"], ["unknown_risk_flags:['High-Impct ']"])  # as it was sent
+
+    def test_an_odd_risk_flags_value_does_not_crash_or_hide_a_known_flag(self):
+        request = {"project": "companionbot", "task_type": "persona_chat"}
+        flag = "output_is_security_critical"
+        for odd, tier in ((None, "haiku"), (7, "haiku"), ([{"a": 1}, None], "haiku"),
+                          (flag, "top"), ((flag,), "top"), ({flag}, "top"), (frozenset([flag]), "top"),
+                          ({flag: 1}.keys(), "top"), ({flag: True}, "top"), ({flag: False}, "haiku"),
+                          ({flag: None, "decision_is_high_impact": True}, "top")):
+            with self.subTest(odd=odd), mock.patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(
+                    gateway.route({**request, "risk_flags": odd}, self.policy)["tier"], tier)
 
     def test_unmatched_task_type_hits_default_rule(self):
         decision = gateway.route({"task_type": "something_novel"}, self.policy)
@@ -169,6 +238,16 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(rec["tier"], "haiku")
         self.assertEqual(rec["outcome"], "ok")
         self.assertEqual(rec["tokens"], {"in": 0, "out": 0, "cached": 0})
+
+    def test_a_flag_in_an_escalation_only_project_is_logged_as_an_escalation(self):
+        for flags in (["output_is_security_critical"], []):
+            gateway.complete({"project": "companionbot", "task_type": "persona_chat",
+                              "risk_flags": flags, "dry_run": True}, self.policy)
+        flagged, plain = map(json.loads, Path(self.tmp.name).read_text().splitlines())
+        self.assertEqual((flagged["tier"], flagged["escalated"], flagged["escalation_trigger"]),
+                         ("top", True, "policy"))
+        self.assertEqual((plain["tier"], plain["escalated"], plain["escalation_trigger"]),
+                         ("haiku", False, None))
 
     def test_route_only_writes_no_telemetry(self):
         # Exploration traffic must not pollute top_tier_share / budget metrics.

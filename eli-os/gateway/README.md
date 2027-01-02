@@ -49,12 +49,19 @@ writes a schema-shaped telemetry record.
 | Spec | Where |
 |------|-------|
 | Classifier (explicit metadata wins, keyword fallback) | `classify()` |
-| Router: project overrides → rules top-down → default | `route()` |
+| Router: risk flags → project overrides → rules top-down → default | `route()` |
 | Escalation triggers with canonical names | `check_escalation()` |
 | Budget guard: top-tier share alert at >15% | `top_tier_share()` + `_finish()` |
 | Per-tier model config (thinking / effort / fallbacks) | `build_payload()` |
 | Model call with retry on 429/5xx, `retry-after` honored | `call_model()` |
 | Telemetry: `model_call` + `gate` JSONL records | `model_call_record()` / `gate_record()` |
+
+A known risk flag always wins the tier, also in a project whose top tier is
+`escalation_only`: that is an escalation, logged with the trigger `policy`. The
+project's batch and workflow settings still apply. A flag no rule knows is listed in
+the decision's `alerts` and on stderr, and the request is routed as if it weren't there.
+`risk_flags` is a list of names, one name, or `{"name": true}`, where a false one doesn't count.
+Capitals, spaces around a name and `-` for `_` don't matter.
 
 Per-tier API behavior baked in (from the current Claude API surface):
 

@@ -10,6 +10,11 @@ Python), so the whole thing runs single-admin on a home box:
                     embed, so it works offline; swap embed_fn for a real model).
 - PolicyStore     : users, force-top-tier rules, budgets (JSON seed in repo).
 
+The database lives in the local runtime folder, where instance/snapshot.py backs it up:
+ELI_MEMORY_DB if set, else eli_memory.db in ELI_RUNTIME (default: %LOCALAPPDATA%/EliOS,
+else ~/.eli-os). Both must be full paths; ~ is allowed. For a store that is never saved,
+call connect(":memory:").
+
 Plus assemble_handoff(): the escalation payload that carries the **full**
 short-term trace (every intermediate output + confidence) up to the top tier —
 never a summary, per the spec's "never hand up a summary" rule.
@@ -24,7 +29,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_DB = Path(os.environ.get("ELI_MEMORY_DB", HERE / "eli_memory.db"))
+OLD_DB = HERE / "eli_memory.db"  # the default until 2027-01-01: inside a public repo, never backed up
 DEFAULT_POLICY_SEED = Path(os.environ.get("ELI_POLICY_SEED", HERE / "policy_seed.json"))
 EMBED_DIM = 256
 
@@ -65,8 +70,53 @@ def cosine(a, b):
 # --------------------------------------------------------------------------- #
 # Connection / schema
 # --------------------------------------------------------------------------- #
+def _env_path(var):
+    """A full path from the environment, or None if unset. Same as instance/snapshot.py's env_path()."""
+    value = os.environ.get(var)
+    if not value:
+        return None
+    path = Path(os.path.expanduser(value))
+    if not path.is_absolute():
+        raise RuntimeError(f"{var} is {value!r}, which is not a full path. It would mean another place "
+                           "in every folder a program is started from, so nothing was done")
+    return path
+
+
+def default_db():
+    """Where the database lives. The folder rule is instance/snapshot.py's runtime_dir();
+    instance/test_backup_finds_memory.py fails if the two come apart."""
+    chosen = _env_path("ELI_MEMORY_DB")
+    # A log left behind when only the .db was moved holds the newest memory. SQLite can't know.
+    log = Path(f"{OLD_DB}-wal")
+    if log.exists() and log.stat().st_size and (OLD_DB.is_symlink() or not OLD_DB.exists()):
+        raise RuntimeError(f"{log} was left behind when its database was moved, and the newest memory is "
+                           "in it. Nothing was changed. Stop what uses the database and copy both files "
+                           "somewhere safe. Then, if nothing was written since the move, put this one "
+                           "beside the database, named like it with -wal at the end. If something was, or "
+                           "you can't tell, don't: it no longer fits and could damage the database. Move it "
+                           "out of that folder to the safe place instead")
+    if chosen:
+        return chosen
+    folder = _env_path("ELI_RUNTIME")
+    if not folder:
+        local = os.environ.get("LOCALAPPDATA")
+        folder = Path(local) / "EliOS" if local else Path.home() / ".eli-os"
+    db = folder / OLD_DB.name
+    # Starting a new, empty database here would look like lost memory, so stop and say so.
+    if OLD_DB.exists() and OLD_DB.resolve() != db.resolve():
+        if db.exists():
+            raise RuntimeError(f"there are two memory databases, {OLD_DB} (the old place) and {db}. "
+                               "Nothing was changed. Look at both, then move the old one out of the "
+                               "repository, or set ELI_MEMORY_DB to the one to use")
+        raise RuntimeError(f"the memory database is still in its old place, {OLD_DB}, where backups "
+                           "miss it. Nothing was changed. Stop what uses it, then move it, with any -wal "
+                           f"and -shm file beside it, to {folder}")
+    folder.mkdir(parents=True, exist_ok=True)
+    return db
+
+
 def connect(db_path=None):
-    conn = sqlite3.connect(str(db_path or DEFAULT_DB))
+    conn = sqlite3.connect(str(db_path or default_db()))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     _init_schema(conn)

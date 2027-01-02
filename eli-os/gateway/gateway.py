@@ -18,7 +18,7 @@ Request JSON shape (the variable suffix; see brain-stack/prompts/prompt_reasoner
     {
       "project": "eli_guardian",            # optional; enables project overrides
       "task_type": "finding_triage_dedup",  # optional; inferred if missing
-      "risk_flags": [],                     # optional; policy store can force top tier
+      "risk_flags": [],                     # optional; a known flag forces the top tier
       "interactive": true,                  # optional; batch guard signal
       "system": "...", "prompt": "...",     # the actual content
       "max_tokens": 16000,                  # optional
@@ -83,10 +83,23 @@ def load_policy(path=POLICY_PATH):
 
 def classify(request, policy):
     """Derive routing features. Explicit fields win; content heuristics fill gaps."""
+    flags = request.get("risk_flags") or []
+    if isinstance(flags, dict):  # {"flag": true}: one that is false is not raised
+        flags = [f for f, on in flags.items() if on]
+    elif isinstance(flags, str) or not hasattr(flags, "__iter__"):  # one bare flag
+        flags = [flags]
+    aliases = policy.get("risk_flag_aliases", {})
+    known = {f for r in policy["rules"] for f in r.get("match", {}).get("risk_flags") or []}
+
+    def flag_name(flag):  # as the rules spell it; one they don't know stays as it was sent
+        name = str(flag).strip().lower().replace("-", "_")
+        name = aliases.get(name, name)
+        return name if name in known else str(flag)
+
     features = {
         "project": request.get("project"),
         "task_type": request.get("task_type"),
-        "risk_flags": request.get("risk_flags", []),
+        "risk_flags": [flag_name(f) for f in flags],
         "interactive": request.get("interactive", True),
         "input_length": len(request.get("prompt", "") or ""),
     }
@@ -110,7 +123,7 @@ def _resolve_override(value):
 
 
 def route(request, policy):
-    """Apply routing/model_tree.json: overrides first, then rules top-down."""
+    """Apply routing/model_tree.json: risk flags, then project overrides, then rules top-down."""
     features = classify(request, policy)
     tiers = policy["tiers"]
     decision = {
@@ -121,25 +134,38 @@ def route(request, policy):
         "alerts": [],
     }
 
-    # 1. Project overrides (most specific).
     overrides = policy.get("project_overrides", {}).get(features["project"] or "", {})
+    resolved = None
     if features["task_type"] in overrides:
         resolved = _resolve_override(overrides[features["task_type"]])
-        # escalation_only entries gate top-tier access; they are not routes.
-        if resolved["tier"] in tiers:
-            decision.update(tier=resolved["tier"], batch=resolved["batch"],
-                            workflow=resolved["workflow"],
-                            route_reason=f"project_override:{features['project']}/{features['task_type']}")
+        decision.update(batch=resolved["batch"], workflow=resolved["workflow"])
+
+    # 1. Risk flags, before any project rule. They raise the tier and leave the project's
+    #    batch and workflow alone. A project limited to escalation_only is not an exception:
+    #    being forced up by policy is an escalation, and is logged as one.
+    flag_rules = [(r["match"]["risk_flags"], r) for r in policy["rules"]
+                  if r.get("match", {}).get("risk_flags") is not None]
+    known = {f for flags, _ in flag_rules for f in flags}
+    unknown = [f for f in features["risk_flags"] if f not in known]
+    if unknown:
+        decision["alerts"].append(f"unknown_risk_flags:{unknown}")
+        _log_private(decision, f"risk flags no rule knows, so they changed nothing: {unknown}")
+    for flags, rule in flag_rules:
+        if any(f in features["risk_flags"] for f in flags):
+            decision.update(tier=rule["route"], escalation_trigger="policy",
+                            route_reason=f"rule:risk_flags:{flags}")
             return _finish(decision, tiers, features)
 
-    # 2. Policy rules, top-down; first match wins.
+    # 2. Project overrides. escalation_only entries gate top-tier access; they are not routes.
+    if resolved and resolved["tier"] in tiers:
+        decision.update(tier=resolved["tier"],
+                        route_reason=f"project_override:{features['project']}/{features['task_type']}")
+        return _finish(decision, tiers, features)
+
+    # 3. The other rules, top-down; first match wins.
     for rule in policy["rules"]:
         match = rule.get("match", {})
-        flags = match.get("risk_flags")
-        if flags is not None:
-            if any(f in features["risk_flags"] for f in flags):
-                decision.update(tier=rule["route"], route_reason=f"rule:risk_flags:{flags}")
-                return _finish(decision, tiers, features)
+        if match.get("risk_flags") is not None:
             continue
         types = match.get("task_type")
         if types is not None:
@@ -369,13 +395,19 @@ def top_tier_share(path=None):
 
 
 def _log_private(decision, text):
-    """Details for whoever runs the gateway (stderr). Never sent to a caller."""
+    """Details for whoever runs the gateway (stderr). Never sent to a caller.
+
+    The caller chooses the request id, and /route needs no token, so it is cut and repr'd:
+    it can't start a new line, steer a terminal or fill the log.
+    """
+    request_id = str(decision["request_id"])
     key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
-    if key:
-        text = text.replace(key, "[key]")  # before the cut, which could leave half a key
+    if key:  # before any cut, which could leave half a key
+        request_id, text = request_id.replace(key, "[key]"), text.replace(key, "[key]")
+    line = f"gateway: {repr(request_id[:80])[:100]}: {text}"  # repr can make one character ten
     try:
         if sys.stderr:
-            print(f"gateway: {decision['request_id']}: {text[:500]}", file=sys.stderr)
+            print(line[:500], file=sys.stderr)
     except OSError:
         pass  # a full log must not lose the answer or its telemetry
 
@@ -401,7 +433,8 @@ def complete(request, policy):
             _log_private(decision, repr(e))
             response = {"error": "model call failed; the gateway's own log has the details"}
     latency_ms = int((time.monotonic() - start) * 1000)
-    write_telemetry(model_call_record(decision, request, response, latency_ms, outcome))
+    write_telemetry(model_call_record(decision, request, response, latency_ms, outcome,
+                                      decision.get("escalation_trigger")))
     return decision, response
 
 
