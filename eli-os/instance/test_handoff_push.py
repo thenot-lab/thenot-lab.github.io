@@ -84,12 +84,16 @@ class HandoffPushTests(unittest.TestCase):
         self.assertEqual(self.run_tool("handoff", "--read").stdout, "# Handoff\nhello\n\n")
         self.assertEqual(self.state(), self.before)
 
-    def test_the_only_git_command_left_is_the_local_bundle(self):
-        calls = [n for n in ast.walk(ast.parse(SCRIPT.read_text(encoding="utf-8")))
-                 if isinstance(n, (ast.List, ast.Tuple)) and n.elts
+    def test_git_only_reads_this_repo_and_makes_a_local_bundle(self):
+        nodes = list(ast.walk(ast.parse(SCRIPT.read_text(encoding="utf-8"))))
+        lists = [n.elts for n in nodes if isinstance(n, (ast.List, ast.Tuple)) and n.elts
                  and getattr(n.elts[0], "value", None) == "git"]
-        words = [[e.value for e in n.elts if isinstance(e, ast.Constant)] for n in calls]
-        self.assertEqual(words, [["git", "-C", "bundle", "create", "--all"]])
+        self.assertEqual([ast.unparse(words) for words in lists[0]], ["'git'", "'-C'", "str(repo)", "*args"])
+        self.assertEqual(len(lists), 1)  # git() is the only place that runs it
+        calls = [[getattr(a, "value", None) for a in n.args[:2]] for n in nodes
+                 if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "git"]
+        self.assertEqual(sorted(calls), [["bundle", "create"], ["bundle", "list-heads"], ["cat-file", "--batch-check"],
+                                         ["rev-parse", "--is-shallow-repository"]])
 
 
 if __name__ == "__main__":

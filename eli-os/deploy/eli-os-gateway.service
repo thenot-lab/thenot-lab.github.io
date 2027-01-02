@@ -10,12 +10,20 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/dominion/thenot-lab.github.io/eli-os/gateway
 EnvironmentFile=-/etc/eli-os/gateway.env
+# The one lasting place it can write: the log, and the memory of code that opens the database.
 Environment=ELI_TELEMETRY=/var/lib/eli-os/telemetry.jsonl
+Environment=ELI_RUNTIME=/var/lib/eli-os
 StateDirectory=eli-os
+StateDirectoryMode=0700
+UMask=0077
 ExecStart=/usr/bin/python3 gateway.py serve --port 8484
 Restart=on-failure
 RestartSec=5
 
+# Not root: systemd makes a user for it, and gives that user the StateDirectory.
+DynamicUser=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

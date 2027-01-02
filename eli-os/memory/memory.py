@@ -33,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 OLD_DB = HERE / "eli_memory.db"  # the default until 2027-01-01: inside a public repo, never backed up
 DEFAULT_POLICY_SEED = Path(os.environ.get("ELI_POLICY_SEED", HERE / "policy_seed.json"))
 EMBED_DIM = 256
+ALL_PROJECTS = object()  # for LongTermStore.search(). Not text, so no project name can ever mean it
 
 
 # --------------------------------------------------------------------------- #
@@ -112,12 +113,18 @@ def default_db():
         raise RuntimeError(f"the memory database is still in its old place, {OLD_DB}, where backups "
                            "miss it. Nothing was changed. Stop what uses it, then move it, with any -wal "
                            f"and -shm file beside it, to {folder}")
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return db
 
 
 def connect(db_path=None):
-    conn = sqlite3.connect(str(db_path or default_db()))
+    path = str(db_path or default_db())
+    if path != ":memory:":
+        try:  # a new one is for its owner only, and SQLite gives its -wal and -shm files the same mode
+            os.close(os.open(os.path.realpath(path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        except FileExistsError:  # and is not opened here: closing it would drop SQLite's locks on it
+            pass
+    conn = sqlite3.connect(path, timeout=30)  # seconds to wait for another writer
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     _init_schema(conn)
@@ -146,6 +153,12 @@ def _init_schema(conn):
     conn.commit()
 
 
+def _check_project(project):
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError(f"a project is needed, not {project!r}: memory is kept apart by project. Pass "
+                         "project=..., or to search every project, project=memory.ALL_PROJECTS")
+
+
 # --------------------------------------------------------------------------- #
 # Short-term store
 # --------------------------------------------------------------------------- #
@@ -159,16 +172,22 @@ class ShortTermStore:
     def __init__(self, conn):
         self.conn = conn
 
-    def create_session(self, session_id, project=None, task_id=None,
+    def create_session(self, session_id, project, task_id=None,
                        cache_key=None, active_constraints=None):
-        self.conn.execute(
-            "INSERT OR REPLACE INTO short_term "
-            "(session_id, project, task_id, cache_key, active_constraints, updated_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (session_id, project, task_id, cache_key,
-             json.dumps(active_constraints or []), time.time()),
-        )
-        self.conn.commit()
+        """ValueError if the id is taken: evict() that session first, or use another id."""
+        _check_project(project)
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO short_term "
+                    "(session_id, project, task_id, cache_key, active_constraints, updated_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (session_id, project, task_id, cache_key,
+                     json.dumps(active_constraints or []), time.time()),
+                )
+        except sqlite3.IntegrityError:
+            raise ValueError(f"there is a session {session_id!r} already, and it was left as it is. "
+                             "evict() it first, or use another id") from None
 
     def append_message(self, session_id, role, content):
         self._append(session_id, "messages", {"role": role, "content": content})
@@ -189,17 +208,19 @@ class ShortTermStore:
     def _append(self, session_id, column, item):
         if column not in self._APPENDABLE_COLUMNS:
             raise ValueError(f"column {column!r} is not appendable")
-        row = self.conn.execute(
-            f"SELECT {column} FROM short_term WHERE session_id=?", (session_id,)
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"no session {session_id!r}")
-        items = json.loads(row[column])
-        items.append(item)
-        self.conn.execute(
-            f"UPDATE short_term SET {column}=?, updated_at=? WHERE session_id=?",
-            (json.dumps(items), time.time(), session_id))
-        self.conn.commit()
+        # The lock comes before the read, or another writer's item in between would be lost.
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            row = self.conn.execute(
+                f"SELECT {column} FROM short_term WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"no session {session_id!r}")
+            items = json.loads(row[column])
+            items.append(item)
+            self.conn.execute(
+                f"UPDATE short_term SET {column}=?, updated_at=? WHERE session_id=?",
+                (json.dumps(items), time.time(), session_id))
 
     def get(self, session_id):
         row = self.conn.execute(
@@ -227,28 +248,35 @@ class LongTermStore:
         self.embed_fn = embed_fn
 
     def write(self, project, record_type, title, text, source=None, supersedes=None):
+        """`supersedes` is the id of a record of the same project, or of an old one saved without
+        a project. KeyError, and nothing is saved, if there is none."""
+        _check_project(project)
         rec_id = "mem_" + hashlib.blake2b(
             f"{project}|{title}|{text}|{time.time()}".encode(), digest_size=8
         ).hexdigest()
         emb = json.dumps(self.embed_fn(f"{title}\n{text}"))
-        self.conn.execute(
-            "INSERT INTO long_term "
-            "(id, project, type, title, text, embedding, source, created_at, supersedes) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (rec_id, project, record_type, title, text, emb, source, time.time(), supersedes),
-        )
-        # Write-back: a decision that supersedes another marks the old one, so
-        # the store stays the living memory, not a stale dump.
-        if supersedes:
+        with self.conn:
             self.conn.execute(
-                "UPDATE long_term SET superseded=1 WHERE id=?", (supersedes,))
-        self.conn.commit()
+                "INSERT INTO long_term "
+                "(id, project, type, title, text, embedding, source, created_at, supersedes) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (rec_id, project, record_type, title, text, emb, source, time.time(), supersedes),
+            )
+            # Write-back: a decision that supersedes another marks the old one, so
+            # the store stays the living memory, not a stale dump.
+            if supersedes and not self.conn.execute(
+                    "UPDATE long_term SET superseded=1 WHERE id=? "
+                    "AND (project=? OR trim(coalesce(project, ''))='')",
+                    (supersedes, project)).rowcount:
+                raise KeyError(f"no record {supersedes!r} in project {project!r}")
         return rec_id
 
-    def search(self, query, project=None, k=5, include_superseded=False):
+    def search(self, query, project, k=5, include_superseded=False):
+        """One project's records, or every project's with project=ALL_PROJECTS."""
         sql = "SELECT * FROM long_term"
         clauses, params = [], []
-        if project:
+        if project is not ALL_PROJECTS:
+            _check_project(project)
             clauses.append("project=?")
             params.append(project)
         if not include_superseded:
@@ -277,7 +305,7 @@ class PolicyStore:
 
     def __init__(self, seed_path=None):
         self.path = Path(seed_path or DEFAULT_POLICY_SEED)
-        self.data = json.loads(self.path.read_text())
+        self.data = json.loads(self.path.read_text(encoding="utf-8"))
 
     def user(self, name):
         return self.data.get("users", {}).get(name)
@@ -336,6 +364,9 @@ def assemble_handoff(session_id, shortterm, longterm, reason, project=None):
     The contradictions between low-confidence outputs are the signal, so the
     full trace goes up verbatim — summarizing would discard exactly what
     triggered the escalation.
+
+    The memory is that of the session's project, or of `project` if given. ValueError if
+    there is neither, as in a session saved before a project was required.
     """
     ctx = shortterm.get(session_id)
     if ctx is None:

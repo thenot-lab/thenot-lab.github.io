@@ -31,7 +31,7 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.repo, self.core = self.root / "repo" / "eli-os", self.root / "core"
-        for f in ("instance/snapshot.py", "memory/memory.py", "memory/policy_seed.json"):
+        for f in ("instance/snapshot.py", "instance/bootstrap.ps1", "memory/memory.py", "memory/policy_seed.json"):
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ELI_OS / f, self.repo / f)
         self.old = self.repo / "memory" / "eli_memory.db"
@@ -39,9 +39,12 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.db = self.runtime / "eli_memory.db"
         self.runs, self.host = 0, ""
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith("ELI_") and k != "LOCALAPPDATA"}
-        self.env.update(HOME=str(self.root), USERPROFILE=str(self.root),
+                    if not k.startswith(("ELI_", "GIT_")) and k != "LOCALAPPDATA"}
+        self.env.update(HOME=str(self.root), USERPROFILE=str(self.root), GIT_CONFIG_NOSYSTEM="1",
                         ELI_CORE=str(self.core), ELI_RUNTIME=str(self.runtime))
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                      "commit", "-q", "--allow-empty", "-m", "start"]):
+            subprocess.run(["git", *args], cwd=self.repo.parent, env=self.env, check=True)
 
     def python(self, folder, code, *args):
         return subprocess.run([sys.executable, "-c", code, *args], cwd=self.repo / folder,
@@ -300,7 +303,7 @@ class BackupFindsMemoryTests(unittest.TestCase):
                 named = self.snapshot()[0]["dbs"]
                 self.assertEqual(len(named), 2)
                 self.assertLessEqual(set(named), set(self.saved("state")))
-        for prefix in ("eli_memory-other-2", "eli_memory-box-2", "eli_memory-box-other-2", "eli_memory-box-box-2"):
+        for prefix in ("eli_memory-other_", "eli_memory-box_", "eli_memory-box-other_", "eli_memory-box-box_"):
             self.assertEqual(len(self.saved("state", f"state-{prefix}")), 5, prefix)
 
     def test_the_largest_backup_outlives_a_week_of_small_ones(self):

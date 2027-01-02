@@ -5,7 +5,8 @@ single-admin / home-scale (SQLite-first; upgrade only when a limit is real).
 
 The database is `eli_memory.db` in the local runtime folder (`ELI_RUNTIME`), the
 folder `instance/snapshot.py` backs up. `ELI_MEMORY_DB` overrides it. Both must be
-full paths (`~` is allowed).
+full paths (`~` is allowed). On systems with file modes a new database, and a folder
+made for it, can be opened by its owner only.
 
 ## 1. Short-term context store
 
@@ -25,6 +26,10 @@ lifetime; evicted or archived after.
 }
 ```
 
+A session needs a `project`. An id that is taken is refused, so a session is never
+overwritten: `evict()` it first, or use another id. Several programs can add to one
+session at the same time.
+
 Backing store: Redis if already running, else a SQLite table. Single admin does
 not need Redis; don't add it for its own sake.
 
@@ -38,14 +43,17 @@ Durable knowledge, retrieved by semantic search at task start.
 - **Schema per record:** `{ id, project, type, title, text, embedding, source,
   created_at, supersedes? }`.
 - **Retrieval:** top-k by cosine similarity, filtered by `project`; injected as
-  the `[CONTEXT_BLOB]` slot of the prompt skeleton.
+  the `[CONTEXT_BLOB]` slot of the prompt skeleton. A project is required. Code that
+  means every project says so: `search(query, project=memory.ALL_PROJECTS)`, which
+  also finds old records saved without one.
 - **Heavy user:** the top tier, for tradeoff analysis and approach
   recommendation — it reads prior decisions so it doesn't re-litigate settled
   ones.
 - **Backing store:** SQLite + sqlite-vec, or pgvector if Postgres already runs.
 - **Write policy:** decisions and playbooks are written back after a task
   completes (with `supersedes` linking the record they replace) so the store
-  is the living memory, not a stale dump.
+  is the living memory, not a stale dump. `supersedes` must name a record of the
+  same project, or an old one saved without a project; otherwise nothing is saved.
 
 ## 3. Profile & policy store
 
