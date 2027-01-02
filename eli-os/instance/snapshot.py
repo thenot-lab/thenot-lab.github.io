@@ -48,6 +48,7 @@ from pathlib import Path
 
 # One per machine, those put aside, and the ones from before. No sync-conflict copies.
 BUNDLE_NAME = r"eli(-[^- ().]+)?\.bundle"
+LOCK_SECONDS = 60  # how long a snapshot waits for another one on this machine
 KEEP_PER_HOST = 5  # newest snapshots kept per host per kind, beside each database's largest
 
 # `handoff --push` ran `git add -A` here and pushed every loose file. This repo is a public
@@ -339,6 +340,28 @@ def file_hash(path):
     return digest.hexdigest()
 
 
+@contextlib.contextmanager
+def one_at_a_time(runtime):
+    """Two snapshots at once could each find the old bundle safe to replace. SQLite's lock is used because it
+    works on every system and ends with the program, however that ends."""
+    con, file = None, runtime / "snapshot.lock"
+    try:
+        os.close(os.open(file, os.O_CREAT | os.O_WRONLY, 0o600))
+        con = sqlite3.connect(file, timeout=LOCK_SECONDS)
+        con.execute("BEGIN IMMEDIATE")
+    except (OSError, sqlite3.Error) as e:
+        if "locked" in str(e):
+            con.close()
+            raise SystemExit(f"error: another snapshot of {runtime} is still running after {LOCK_SECONDS} "
+                             "seconds. Nothing was saved. Run this again when it is done") from None
+        # the folder takes no files: what can be saved still is, and the rest is reported
+    try:
+        yield
+    finally:
+        if con:
+            con.close()
+
+
 class RepoNotSaved(Exception):
     """Why there is no new bundle. The old one is left as it is."""
 
@@ -356,6 +379,10 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
 
     def heads(file):
         return {ln.split()[0] for ln in git("bundle", "list-heads", str(file)).stdout.splitlines()}
+
+    def whole(file):  # the list of heads says nothing of the rest, and only a clone reads all of it
+        with tempfile.TemporaryDirectory(dir=runtime) as tmp:
+            return not git("clone", "-q", "--bare", str(file), str(Path(tmp) / "r")).returncode
 
     r = git("rev-parse", "--is-shallow-repository", "HEAD^{commit}")
     shallow = r.stdout.split()[:1]
@@ -376,7 +403,10 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
             old = heads(bundle)  # none if it can't be read
             found = git("cat-file", "--batch-check", text="".join(f"{c}^{{commit}}\n" for c in old)).stdout
             lost = old - {ln.split()[0] for ln in found.splitlines() if " commit " in ln}
-            if not old or lost - set().union(*map(heads, bundle.parent.glob(f"eli-{me}_*.bundle"))):
+            for other in bundle.parent.glob(f"eli-{me}_*.bundle"):
+                if lost & heads(other) and whole(other):
+                    lost -= heads(other)
+            if not old or lost:
                 kept = bundle.with_name(f"eli-{me}_{stamp()}.bundle")
                 if kept.exists():
                     raise RepoNotSaved(f"there is a {kept.name} already. Run this again")
@@ -570,7 +600,7 @@ def handoff_read(core):
             print(f"warn: {p.name} was skipped: it is empty", file=sys.stderr)
             continue
         date = re.match("next_session_handoff_([0-9]{4})_([0-9]{2})_([0-9]{2})(?:_([0-9]{6})Z)?", p.name)
-        if not date or not _date_problem(f"{date[1]}{date[2]}{date[3]}T{date[4] or '000000'}Z"):
+        if date and not _date_problem(f"{date[1]}{date[2]}{date[3]}T{date[4] or '000000'}Z"):
             return p
         print(f"warn: {p.name} was skipped, and left where it is: that is no real date, or more than a day "
               "ahead of this machine's clock. If the clock is right and the note is good, put the right "
@@ -600,6 +630,40 @@ def main(argv):
                          "be written to and has room, then run this again") from None
 
 
+def save(core, runtime, argv):
+    repo = argv[argv.index("--repo") + 1] if "--repo" in argv else Path(__file__).resolve().parents[2]
+    chosen = env_path("ELI_MEMORY_DB")  # a bad one stops here, before anything is saved
+    known = not machine(runtime, make=True).endswith("_")
+    saved, skipped = snapshot_dbs(core, runtime, chosen or runtime / OLD_MEMORY_DB.name)
+    missing = missing_dbs(core, runtime, chosen, saved, skipped)
+    if not known:
+        missing.append(f"this machine's id could not be written to {runtime / 'machine-id'}, so its copies "
+                       "could be taken for those of another one")
+    dbs = list(saved.values())
+    tel, bundle = [], None
+    try:
+        tel = snapshot_telemetry(core, runtime)
+        with part_file(core) as tmp:  # so that the core alone is enough to set up a machine
+            shutil.copyfile(Path(__file__).with_name("bootstrap.ps1"), tmp)
+            atomic_publish(tmp, core / "bootstrap.ps1")
+        bundle = snapshot_repo(core, runtime, repo, with_stash="--with-stash" in argv[2:])
+    except RepoNotSaved as e:
+        missing.append(f"the repo was not backed up, and a bundle made earlier is left as it is: {e}")
+    except OSError as e:
+        missing.append(f"the log or the repo could not be backed up: {e}. Check that {runtime} and "
+                       f"{core} can be written to and have room")
+    if not missing:  # else the manifest keeps naming the last complete snapshot, which stays
+        write_manifest(core, {"last_snapshot": {"dbs": dbs, "telemetry": tel, "bundle": bundle}})
+        prune(core / "state", dbs, and_largest=True)
+        prune(core / "telemetry", tel)
+    print(json.dumps({"dbs": dbs, "telemetry": tel, "bundle": bundle, "missing": missing}, indent=2))
+    for why in date_problems(core).values():
+        print(f"warn: {why}", file=sys.stderr)
+    for m in missing:
+        print(f"error: BACKUP INCOMPLETE: {m}", file=sys.stderr)
+    return 1 if missing else 0
+
+
 def run(argv):
     if len(argv) < 2:
         print(__doc__)
@@ -610,37 +674,8 @@ def run(argv):
     core, runtime = core_dir(), runtime_dir()
 
     if cmd == "snapshot":
-        repo = argv[argv.index("--repo") + 1] if "--repo" in argv else Path(__file__).resolve().parents[2]
-        chosen = env_path("ELI_MEMORY_DB")  # a bad one stops here, before anything is saved
-        known = not machine(runtime, make=True).endswith("_")
-        saved, skipped = snapshot_dbs(core, runtime, chosen or runtime / OLD_MEMORY_DB.name)
-        missing = missing_dbs(core, runtime, chosen, saved, skipped)
-        if not known:
-            missing.append(f"this machine's id could not be written to {runtime / 'machine-id'}, so its copies "
-                           "could be taken for those of another one")
-        dbs = list(saved.values())
-        tel, bundle = [], None
-        try:
-            tel = snapshot_telemetry(core, runtime)
-            with part_file(core) as tmp:  # so that the core alone is enough to set up a machine
-                shutil.copyfile(Path(__file__).with_name("bootstrap.ps1"), tmp)
-                atomic_publish(tmp, core / "bootstrap.ps1")
-            bundle = snapshot_repo(core, runtime, repo, with_stash="--with-stash" in argv[2:])
-        except RepoNotSaved as e:
-            missing.append(f"the repo was not backed up, and a bundle made earlier is left as it is: {e}")
-        except OSError as e:
-            missing.append(f"the log or the repo could not be backed up: {e}. Check that {runtime} and "
-                           f"{core} can be written to and have room")
-        if not missing:  # else the manifest keeps naming the last complete snapshot, which stays
-            write_manifest(core, {"last_snapshot": {"dbs": dbs, "telemetry": tel, "bundle": bundle}})
-            prune(core / "state", dbs, and_largest=True)
-            prune(core / "telemetry", tel)
-        print(json.dumps({"dbs": dbs, "telemetry": tel, "bundle": bundle, "missing": missing}, indent=2))
-        for why in date_problems(core).values():
-            print(f"warn: {why}", file=sys.stderr)
-        for m in missing:
-            print(f"error: BACKUP INCOMPLETE: {m}", file=sys.stderr)
-        return 1 if missing else 0
+        with one_at_a_time(runtime):
+            return save(core, runtime, argv)
     elif cmd == "restore":
         source = argv[argv.index("--from") + 1] if "--from" in argv else None
         result = restore_state(core, runtime, force="--force" in argv[2:], source=source)

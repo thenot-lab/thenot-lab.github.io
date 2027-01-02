@@ -118,3 +118,17 @@ jobs:
               Check ((git -C "$New\repo" rev-parse never-pushed) -eq $Sha) "run ${Run}: the unpushed branch is back"
               Check (Test-Path "$New\eli_memory.db") "run ${Run}: the memory database is back"
           }
+          $Good = (Get-ChildItem "$Core\repo\*.bundle").FullName
+          [IO.File]::WriteAllBytes("$Core\repo\eli-cut.bundle", [IO.File]::ReadAllBytes($Good)[0..2000])
+          Copy-Item $Good "$Core\repo\eli-busy.bundle"
+          (Get-Item "$Core\repo\eli-cut.bundle").LastWriteTime = (Get-Date).AddMinutes(1)
+          (Get-Item "$Core\repo\eli-busy.bundle").LastWriteTime = (Get-Date).AddMinutes(2)
+          Rename-Item $Good "eli-other.bundle"  # else this host's own comes first
+          $Busy = [IO.File]::Open("$Core\repo\eli-busy.bundle", "Open", "Read", "None")
+          $Third = Join-Path $env:RUNNER_TEMP "third machine"
+          $Said = (& "$Core\bootstrap.ps1" -Core $Core -Runtime $Third 3>&1 6>&1 | Out-String) -replace "\s+", " "
+          $Busy.Close()
+          Write-Host $Said
+          Check ($Said -match "eli-busy.bundle could not be read") "a bundle in use is named"
+          Check ($Said -match "eli-cut.bundle could not be cloned") "a bundle that is cut short is named"
+          Check ((git -C "$Third\repo" rev-parse never-pushed) -eq $Sha) "the next bundle was used"

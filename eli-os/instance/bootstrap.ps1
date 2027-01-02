@@ -52,7 +52,12 @@ foreach ($File in $Found) {
     $Bundle = $File.FullName
     $MarkName = "$($File.Name).sha256"
     $Mark = Join-Path $Runtime $MarkName
-    $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Bundle).Hash
+    $Hash = $null
+    try { $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Bundle).Hash } catch { }
+    if (-not $Hash) {
+        Write-Warning "$($File.Name) could not be read: it may be in use, or not synced yet. The next one is tried, and GitHub last."
+        continue
+    }
     $Made = $null
     try { $Made = ("$(Get-Content -LiteralPath $Mark -TotalCount 1)".Trim() -split "\s+")[0] } catch { }
     if (($null -eq $Made) -or ($Made -match "[^ -~]")) {
@@ -75,7 +80,7 @@ foreach ($File in $Found) {
         # A clone has one branch of its own. Bring all of them, or the next snapshots would lose them.
         git -C $RepoDir fetch --no-prune --update-head-ok $Bundle "refs/heads/*:refs/heads/*" "refs/remotes/*:$Beside/*"
     } else {
-        git -C $RepoDir fetch --no-prune $Bundle "refs/heads/*:$Beside/*"
+        git -C $RepoDir fetch --no-prune $Bundle "refs/heads/*:$Beside/*" "refs/remotes/origin/*:$Beside/origin/*"
     }
     if ($LASTEXITCODE) {
         Write-Warning "not every branch came out of $Bundle. Keep that file, and see git's message above. One that was rewritten since an earlier run is rejected: to take it, give the one that is here a branch of its own, remove it with git branch -rd, and run this again."

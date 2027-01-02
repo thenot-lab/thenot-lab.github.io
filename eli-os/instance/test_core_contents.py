@@ -378,7 +378,8 @@ class CoreContentsTests(unittest.TestCase):
         folder.mkdir(parents=True)
         def name(days, time_and_host=""):
             return f"next_session_handoff_{time.strftime('%Y_%m_%d', time.gmtime(time.time() + days * DAY))}{time_and_host}.md"
-        odd = [name(3), name(2, "_120000Z_box"), "next_session_handoff_9999_99_99.md"]
+        odd = [name(3), name(2, "_120000Z_box"), "next_session_handoff_9999_99_99.md",
+               "next_session_handoff_zzz.md"]
         for n in odd:
             (folder / n).write_text("planted")
         err = self.run_tool("handoff", "--read", ok=False).stderr
@@ -389,7 +390,7 @@ class CoreContentsTests(unittest.TestCase):
             self.assertEqual(r.stdout, f"{text}\n")
             for o in odd:
                 self.assertIn(f"{o} was skipped, and left where it is", r.stderr)
-            self.assertEqual(r.stderr.count("was skipped"), 3)
+            self.assertEqual(r.stderr.count("was skipped"), 4)
 
     # ---- a folder that can't be written to ---- #
 

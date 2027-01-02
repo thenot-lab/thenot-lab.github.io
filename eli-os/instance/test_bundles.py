@@ -49,8 +49,8 @@ class Setup:
         "$Id =": lambda s: None,
         "$Found =": lambda s: s.v.update(Found=[
             SimpleNamespace(Name=p.name, BaseName=p.stem, FullName=str(p)) for p in s.bundles()]),
-        "$Hash =": lambda s: s.v.update(Hash=snapshot.file_hash(s.v["Bundle"])),
-        "try {": lambda s: s.v.update(Made=snapshot.first_word(Path(s.v["Mark"]))),
+        "try { $Hash =": lambda s: s.v.update(Hash=s.hash(s.v["Bundle"])),
+        "try { $Made =": lambda s: s.v.update(Made=snapshot.first_word(Path(s.v["Mark"]))),
         "$Rest =": lambda s: s.v.update(Rest=", ".join(f.Name for f in s.v["Found"] if f.Name != s.v["Used"])),
     }
 
@@ -108,6 +108,12 @@ class Setup:
     def fill(self, text):
         text = re.sub(r"\$\(\$(\w+)\.(\w+)\)", lambda m: getattr(self.v[m[1]], m[2]), text)
         return re.sub(r"\$(\w+)", lambda m: str(self.v[m[1]]), text)
+
+    def hash(self, file):
+        try:
+            return snapshot.file_hash(file)
+        except OSError:
+            return None
 
     def filled(self, folder):
         return os.listdir(folder)
@@ -274,6 +280,31 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Run this again", err)
         self.assertEqual({n: (self.folder / n).read_bytes() for n in self.names()}, before)
 
+    def test_one_put_aside_counts_only_if_all_of_it_can_be_read(self):
+        for clone in ("a", "other"):
+            self.new_repo(clone)
+        lost = self.commit("a", "of-a")
+        name = self.backup("a")[0]
+        bad = self.folder / name.replace(".", "_20270101T000000Z.")
+        bad.write_bytes((self.folder / name).read_bytes()[:-20])  # its list of heads is whole
+        self.assertIn(lost, self.heads(bad.name))
+        self.assertIn("doesn't have", self.backup("a", repo="other", when="20270101T000001Z")[1])
+        kept = self.folder / name.replace(".", "_20270101T000001Z.")
+        self.run_git("clone", "-q", "--bare", str(kept), str(self.root / "whole"))
+        self.assertIn(lost, self.heads(kept.name))
+
+    def test_two_snapshots_never_run_at_once_on_one_machine(self):
+        self.new_repo("a")
+        runtime = self.root / "a"
+        with mock.patch.dict(os.environ, {**self.env, "ELI_RUNTIME": str(runtime)}), \
+                mock.patch.object(snapshot, "LOCK_SECONDS", 0.1), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            args = ["snapshot.py", "snapshot", "--repo", str(self.repo("a"))]
+            with snapshot.one_at_a_time(runtime), self.assertRaisesRegex(SystemExit, "another snapshot of"):
+                snapshot.main(args)
+            self.assertFalse((runtime / "machine-id").exists() or self.names())
+            snapshot.main(args)
+        self.assertEqual(len(self.names()), 1)
+
     def test_a_repo_that_was_deleted_and_cloned_again_does_not_overwrite_the_old_work(self):
         self.new_repo("github")
         self.run_git("clone", "-q", str(self.github), str(self.repo("a")))
@@ -438,6 +469,32 @@ class BundleTests(unittest.TestCase):
             self.setup_script("x")
         self.assertFalse(self.repo("x").exists())
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), outer_refs)
+
+    def test_a_bundle_that_cannot_be_read_is_named_and_the_next_one_tried(self):
+        self.new_repo("a")
+        self.backup("a")
+        (self.folder / "eli-x.bundle").write_bytes(b"in use")
+        real = Setup.hash
+        with mock.patch.object(Setup, "hash", lambda s, file: None if file.endswith("eli-x.bundle") else real(s, file)):
+            said = self.setup_script("x")
+        self.assertIn("eli-x.bundle could not be read", said)
+        self.assertIn("bundles not used: eli-x.bundle", said)
+        self.assertIn("refs/heads/main", self.refs("x"))
+
+    def test_an_existing_repo_gets_the_branches_that_a_bundle_has_as_remote_ones_only(self):
+        self.new_repo("github")
+        lost = self.commit("github", "not-pushed")
+        self.run_git("clone", "-q", str(self.github), str(self.repo("a")))  # as from an old bundle
+        name = Path(self.backup("a")[0]).stem
+        self.new_repo("b")
+        for _ in range(2):  # and again changes nothing
+            self.setup_script("b")
+            refs = self.refs("b")
+            self.assertEqual(refs[f"refs/remotes/bundle/{name}/origin/not-pushed"], lost)
+        self.backup("b")
+        self.setup_script("b")
+        own = Path([n for n in self.names() if n != f"{name}.bundle"][0]).stem
+        self.assertEqual({r for r in self.refs("b") if r not in refs}, {f"refs/remotes/bundle/{own}/main"})
 
     def test_a_folder_with_files_and_no_repo_stops_it(self):
         self.new_repo("a")
