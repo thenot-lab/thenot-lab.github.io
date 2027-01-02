@@ -4,6 +4,7 @@ local runtime stays as it is. Every test runs snapshot.py as a program, in throw
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -36,12 +37,12 @@ class CutFiles(unittest.TestCase):
         path.mkdir(exist_ok=True)
         return path
 
-    def tool(self, where, *args, at=None):
+    def tool(self, where, *args, at=None, before=""):
         """Returns the exit code, what it printed, and what it said. `at` is the time it is given, as a stamp."""
         code = f"import sys; sys.path.insert(0, {str(HERE)!r}); import snapshot\n"
         if at:
             code += f"snapshot.stamp = lambda: {at!r}\n"
-        r = subprocess.run([sys.executable, "-c", f"{code}sys.exit(snapshot.main(['snapshot.py', *sys.argv[1:]]))", *args],
+        r = subprocess.run([sys.executable, "-c", f"{code}{before}sys.exit(snapshot.main(['snapshot.py', *sys.argv[1:]]))", *args],
                            env={**self.env, "ELI_RUNTIME": str(self.runtime(where))}, capture_output=True, text=True)
         return r.returncode, r.stdout, r.stderr
 
@@ -60,13 +61,13 @@ class CutFiles(unittest.TestCase):
             con.close()
 
     def snapshot(self, where, day):
-        at = f"2027010{day}T000000Z"
+        at = f"2026120{day}T000000Z"
         code, out, err = self.tool(where, "snapshot", "--repo", str(self.repo), at=at)
         self.assertEqual(code, 0, err)
         return json.loads(out)
 
-    def restore(self, where, *args):
-        code, out, err = self.tool(where, "restore", *args)
+    def restore(self, where, *args, **how):
+        code, out, err = self.tool(where, "restore", *args, **how)
         return code, json.loads(out), err
 
     def damages(self, good):
@@ -117,7 +118,8 @@ class CutFiles(unittest.TestCase):
             code, out, err = self.restore(where)
             self.assertEqual((code, out["restored"]), (0, [f"{old} -> eli_memory.db"]))
             self.assertIn(f"warn: {new}: the snapshot is damaged: it has", err)
-            self.assertIn(f"An older one was taken instead: {old}", err)
+            self.assertIn(f"An older copy was taken instead: {old}", err)
+            self.assertNotIn("isn't here", err)
             self.assertEqual(self.rows(where), want)
 
     def test_a_cut_copy_from_before_there_were_sums_is_refused_too(self):
@@ -172,9 +174,9 @@ class CutFiles(unittest.TestCase):
         self.assertEqual(self.tool("a", "handoff", "--write", str(note))[0], 0)
         self.assertEqual(self.tool("a", "handoff", "--read")[2], "")
         saved, = (self.core / "handoffs").iterdir()
-        saved.write_text("do this")
+        saved.write_bytes("do thé".encode()[:-1])  # inside a letter
         code, out, err = self.tool("a", "handoff", "--read")
-        self.assertEqual((code, out), (0, "do this\n"))
+        self.assertEqual((code, out[:6]), (0, "do th\ufffd"))
         self.assertIn(f"warn: {saved.name} may not be whole", err)
 
     def test_a_damaged_sum_blames_no_good_copy(self):
@@ -199,10 +201,16 @@ class CutFiles(unittest.TestCase):
         self.fill("a", 1)
         self.snapshot("a", 1)
         a, old = self.runtime("a"), time.time() - 2 * 24 * 60 * 60
+        mine = self.root / "mine"  # a folder of the person's own, linked from the core
+        mine.mkdir()
+        (self.core / "photos").mkdir()
         gone = [self.core / "state" / "tmpab12cd_3.part", self.core / "tmpab12cd_3.part", a / "tmpab12cd_3.part",
-                a / "check-ab12cd_3"]
+                self.core / "sums" / "tmpab12cd_3.part", self.core / "repo" / "tmpab12cd_3.part.lock",
+                a / "tmpab12cd_3.part-journal", a / "eli-os-check-ab12cd_3"]
         stays = [self.core / "state" / "tmpab12cd_4.part", self.core / "state" / "mine.part", a / "tmpab12cd_3.txt",
-                 a / "check-mine-too", a / "replaced-20270101T000000Z-ab12cd_3"]
+                 self.core / "photos" / "tmpab12cd_3.part", mine / "tmpab12cd_3.part", self.core / "check-20261229",
+                 self.core / "handoffs" / "check-20261229", a / "check-20261229", self.core / "eli-os-check-ab12cd_3",
+                 a / "replaced-20261201T000000Z-ab12cd_3"]
         for p in gone + stays:
             if p.suffix:
                 p.write_text("x")
@@ -212,9 +220,124 @@ class CutFiles(unittest.TestCase):
                 (p / "r" / "objects" / "ab").chmod(0o400)
             if p != stays[0]:
                 os.utime(p, (old, old))
+        if os.name != "nt":  # a link needs a right there
+            (self.core / "linked").symlink_to(mine)
+            (self.core / "repo" / "tmpab12cd_5.part").symlink_to(stays[1])
+            shutil.rmtree(self.core / "handoffs")
+            (self.core / "handoffs").symlink_to(mine)
+            stays = [p for p in stays if p.parent.name != "handoffs"] + [self.core / "repo" / "tmpab12cd_5.part"]
         self.snapshot("a", 2)
         self.assertEqual([p.name for p in gone if p.exists()], [])
         self.assertEqual([p.name for p in stays if not p.exists()], [])
+
+    def unreadable(self, path):
+        """What a file that OneDrive has only online is like while there is no network."""
+        return (f"real = [open, snapshot.shutil.copyfile]\n"
+                f"def no(p):\n    if str(p) == {str(path)!r}: raise OSError(22, 'Invalid argument')\n"
+                "def o(p, *a, **k): no(p); return real[0](p, *a, **k)\n"
+                "def c(p, *a, **k): no(p); return real[1](p, *a, **k)\n"
+                "snapshot.open, snapshot.shutil.copyfile = o, c\n")
+
+    def test_a_copy_that_cannot_be_read_stops_nothing(self):
+        self.fill("a", 5)
+        (self.runtime("a") / "telemetry.jsonl").write_text("{}\n")
+        first = self.snapshot("a", 1)
+        self.fill("a", 5)
+        new = self.snapshot("a", 2)
+        code, out, _ = self.restore("b", before=self.unreadable(self.core / "telemetry" / new["telemetry"][0]))
+        self.assertEqual((code, out["restored"]), (1, [f"{new['dbs'][0]} -> eli_memory.db"]))
+        self.assertIn("it can't be read: Invalid argument", out["failed"][0])
+        self.assertIn(f"The newest good one: {first['telemetry'][0]}", out["failed"][0])
+        code, out, err = self.restore("c", before=self.unreadable(self.core / "state" / new["dbs"][0]))
+        self.assertEqual((code, out["restored"]), (0, [f"{first['dbs'][0]} -> eli_memory.db"]))
+        self.assertIn("it can't be read: Invalid argument", err)
+
+    @unittest.skipIf(os.name == "nt", "the modes of a folder do nothing there")
+    def test_a_core_from_before_that_takes_no_files_can_be_restored(self):
+        self.fill("a", 5)
+        self.snapshot("a", 1)
+        shutil.rmtree(self.core / "sums")
+        made = "snapshot.Path.mkdir = lambda p, *a, **k: p.exists() or exec('raise OSError(30, \"read-only\")')\n"
+        code, out, err = self.restore("b", before=made)
+        self.assertEqual((code, len(out["restored"])), (0, 1), err)
+
+    def test_what_could_not_be_compared_or_is_not_here_yet_is_said(self):
+        self.fill("a", 5)
+        first, = self.snapshot("a", 1)["dbs"]
+        self.assertEqual(self.restore("b")[2], f"warn: this machine had no backup of its own. Taken: {first} (2026-12-01 "
+                         f"00:00 UTC), from {first.split('-')[2]}\n")
+        self.fill("a", 5)
+        second, = self.snapshot("a", 2)["dbs"]
+        file = self.core / "state" / second
+        file.rename(self.root / "not-synced-yet")
+        code, out, err = self.restore("c")
+        self.assertEqual((code, out["restored"]), (0, [f"{first} -> eli_memory.db"]))
+        self.assertIn(f"warn: {second} is newer than the copy that was taken, and isn't here", err)
+        (self.root / "not-synced-yet").rename(file)
+        self.assertNotIn("isn't here", self.restore("d")[2])
+        for n, damage in enumerate((lambda s: s.write_bytes(s.read_bytes()[:40]), lambda s: s.unlink())):
+            damage(self.core / "sums" / f"{second}.sha256")
+            code, _, err = self.restore(f"e{n}")
+            self.assertEqual(code, 0)
+            self.assertIn(f"warn: {second} could not be compared with what was saved", err)
+            self.assertEqual(json.loads(self.tool("a", "status")[1])["not_checked"], [second])
+
+    def test_when_every_own_copy_is_damaged_each_is_named_and_so_is_another_machine(self):
+        self.fill("a", 5)
+        own = [self.snapshot("a", day)["dbs"][0] for day in (1, 2)]
+        self.fill("b", 5)
+        other, = self.snapshot("b", 3)["dbs"]
+        for name in own:
+            (self.core / "state" / name).write_bytes(b"")
+        before = (self.runtime("a") / "eli_memory.db").read_bytes()
+        code, out, _ = self.restore("a", "--force")
+        self.assertEqual((code, out["restored"]), (1, []))
+        for name in own:
+            self.assertTrue(any(f.startswith(f"{name}: the snapshot is damaged") for f in out["failed"]))
+        self.assertIn(other, out["failed"][-1])
+        self.assertIn("--from", out["failed"][-1])
+        self.assertEqual((self.runtime("a") / "eli_memory.db").read_bytes(), before)
+        (self.core / "state" / other).write_bytes(b"")
+        self.assertEqual(len(self.restore("new")[1]["failed"]), 3)
+
+    def test_a_damaged_copy_is_not_kept_as_the_largest_while_a_whole_one_goes(self):
+        self.fill("a", 300)
+        good, bad = (self.snapshot("a", day)["dbs"][0] for day in (1, 2))
+        data = bytearray((self.core / "state" / bad).read_bytes())
+        data[len(data) // 2] ^= 255
+        (self.core / "state" / bad).write_bytes(data)
+        (self.runtime("a") / "eli_memory.db").unlink()
+        self.fill("a", 1)
+        for day in range(3, 9):
+            self.snapshot("a", day)
+        kept = {p.name for p in (self.core / "state").iterdir()}
+        self.assertIn(good, kept)
+        self.assertNotIn(bad, kept)
+
+    def test_an_empty_database_does_not_stand_in_for_a_damaged_copy_of_a_full_one(self):
+        self.fill("a", 5)
+        name, = self.snapshot("a", 1)["dbs"]
+        copy = self.core / "state" / name
+        con = sqlite3.connect(copy)
+        con.execute("DELETE FROM m")  # a whole database, and not the one that was saved
+        con.commit()
+        con.close()
+        (self.runtime("a") / "eli_memory.db").unlink()
+        self.fill("a", 0)
+        self.assertEqual(self.tool("a", "snapshot", "--repo", str(self.repo))[0], 1)
+        self.assertEqual([p.name for p in (self.core / "state").iterdir()], [name])
+
+    def test_logs_of_this_machine_come_first(self):
+        for m in "ab":
+            self.fill(m, 1)
+            (self.runtime(m) / "telemetry.jsonl").write_text("{}\n")
+        mine, = self.snapshot("a", 1)["telemetry"]
+        theirs, = self.snapshot("b", 2)["telemetry"]
+        (self.core / "telemetry" / theirs).write_text("")
+        self.assertEqual(self.restore("a", "--force")[0], 0)
+        self.assertEqual(self.restore("new")[0], 1)
+        (self.core / "telemetry" / mine).write_text("")
+        self.assertIn(mine, self.restore("a", "--force")[1]["failed"][0])
 
     def test_a_kill_between_the_bundle_and_its_fingerprint_leaves_one_that_fits(self):
         self.fill("a", 1)
@@ -241,6 +364,12 @@ class CutFiles(unittest.TestCase):
         bundle, = (self.core / "repo").glob("*.bundle")
         bundle.write_bytes(bundle.read_bytes() + b"x")  # someone else's change is still seen, and not blessed
         self.assertIn("CHANGED", snapshot.check_bundle(self.core, runtime))
+        for step, says in ((2, "CHANGED"), (3, "checked: it fits")):  # the changed one is there, and then the new one
+            done = []
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(snapshot, "atomic_publish", publish), \
+                    mock.patch("sys.stderr"), self.assertRaises(KeyboardInterrupt):
+                snapshot.snapshot_repo(self.core, runtime, self.repo)
+            self.assertIn(says, snapshot.check_bundle(self.core, runtime))
 
 
 if __name__ == "__main__":

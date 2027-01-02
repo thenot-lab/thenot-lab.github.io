@@ -118,6 +118,23 @@ jobs:
               Check ((git -C "$New\repo" rev-parse never-pushed) -eq $Sha) "run ${Run}: the unpushed branch is back"
               Check (Test-Path "$New\eli_memory.db") "run ${Run}: the memory database is back"
           }
+          $Made = Get-ChildItem "$Old\*.bundle.sha256"  # as if it had been made on the new machine
+          $Line = [IO.File]::ReadAllText($Made.FullName)
+          $Mark = Join-Path $New $Made.Name
+          [IO.File]::WriteAllText($Mark, ("0" * 64) + "  new.bundle`n" + $Line)
+          $Said = (& "$Core\bootstrap.ps1" -Core $Core -Runtime $New 3>&1 6>&1 | Out-String) -replace "\s+", " "
+          Check ($Said -match "checked, it fits the fingerprint") "one of two fingerprints is enough"
+          [IO.File]::WriteAllText($Mark, ("0" * 64) + "  new.bundle`n")
+          $Said = (& "$Core\bootstrap.ps1" -Core $Core -Runtime $New 3>&1 6>&1 | Out-String) -replace "\s+", " "
+          Check ($Said -match "CHANGED: it doesn't fit") "a bundle that fits none is not used"
+          $Copy = (Get-ChildItem "$Core\state\*.db" | Sort-Object Name | Select-Object -Last 1).FullName
+          $Whole = [IO.File]::ReadAllBytes($Copy)
+          [IO.File]::WriteAllBytes($Copy, $Whole[0..($Whole.Length - 21)])
+          $Cut = Join-Path $env:RUNNER_TEMP "cut copy"
+          $Said = (& "$Core\bootstrap.ps1" -Core $Core -Runtime $Cut 3>&1 6>&1 | Out-String) -replace "\s+", " "
+          Check ($Said -match "the snapshot is damaged") "a copy that is cut short is named"
+          Check (-not (Test-Path "$Cut\eli_memory.db")) "a copy that is cut short is not restored"
+          [IO.File]::WriteAllBytes($Copy, $Whole)
           $Good = (Get-ChildItem "$Core\repo\*.bundle").FullName
           [IO.File]::WriteAllBytes("$Core\repo\eli-cut.bundle", [IO.File]::ReadAllBytes($Good)[0..2000])
           Copy-Item $Good "$Core\repo\eli-busy.bundle"

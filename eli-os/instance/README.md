@@ -27,7 +27,8 @@ The design splits the instance into two halves:
    consistent files produced by `VACUUM INTO` and moved into place with an
    atomic rename.
 2. **Everything in the synced folder is atomic and stamped.** Writes go to a
-   temp name then `os.replace()` — OneDrive never sees a half-written file.
+   temp name then `os.replace()`, so no name that counts ever holds a half-written file here.
+   What another machine has received may still be half a file: see *A copy that isn't whole* below.
    Snapshot names carry `<host>-<utc-timestamp>` so two machines can never
    collide on the same filename; last-N are kept per host, and OneDrive's own
    30-day version history backs even that. The largest backup of each database
@@ -41,7 +42,7 @@ The design splits the instance into two halves:
 ├── telemetry\    telemetry-<log>-<host>-<ts>.jsonl  ← rotated telemetry copies
 ├── repo\         eli-<host>.bundle  ← git bundle: HEAD and every branch, one per machine
 ├── handoffs\     next_session_handoff_<date>_<time>_<host>.md  ← session handoffs (newest wins)
-├── sums\         <file>.sha256  ← size and SHA-256 of each file in state, telemetry and handoffs
+├── sums\         <file>.sha256  ← size and SHA-256 of each copy and note
 ├── bootstrap.ps1                            ← sets up a new machine; copied with each snapshot
 └── instance.json                            ← manifest: ports, paths, versions
 ```
@@ -94,16 +95,20 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>_<time>_<host>
     one of them fits whenever it is stopped.
   - *changed*: the bundle isn't used, and the next one is tried. If the machine that made it has the new SHA-256 in its file, copy that file here
     and run it again.
-- **A copy that isn't whole is never restored.** A sync that stops halfway, or a disk fault, can
-  leave a file that looks fine. `snapshot` keeps the size and SHA-256 of each copy in `sums\`.
-  `restore` checks them before it touches what is in the local runtime:
-  - *a damaged database copy* is left out, the next older one is taken, and it says which. If
-    none is whole it exits 1 and changes nothing.
-  - *a damaged log copy or `instance.json`* is named, and it exits 1, after it has restored what it
-    can. Neither is used by `restore`, but the rest of the folder may not have synced either.
-  - *one without a sum*, from before 2027-01-02, is judged by what is in it. A changed byte
-    isn't noticed there, a missing end is.
-  - `status` checks every copy, lists the damaged ones under `damaged`, and then exits 1.
+- **A copy that isn't whole is not restored.** A sync that stops halfway, or a disk fault, can
+  leave a file that looks fine. `snapshot` keeps the size and SHA-256 of each copy in `sums\`, and
+  `restore` compares them before it touches what is in the local runtime:
+  - *A damaged database copy*, or one that can't be read, is left out. The next older one is
+    taken, and it says which. If none is whole it exits 1, and that database stays as it is.
+  - *A newer copy that hasn't arrived yet* is named, when its sum has.
+  - *A damaged log copy or `instance.json`* is named, and it exits 1 after restoring what it can.
+    `restore` uses neither, but the rest of the folder may not have synced either.
+  - *A copy without a sum*, from an older `snapshot.py` or not synced yet, is judged by what is in
+    it, and `restore` says so. A missing end is noticed there, a changed byte isn't.
+  - `status` compares every database and log copy, lists the damaged ones under `damaged`, and
+    then exits 1. Those without a sum are under `not_checked`. Bundles aren't in it: `restore`
+    and `bootstrap.ps1` look at those.
+  - `handoff --read` shows a note that was changed since, and says so: you may have edited it.
   - The sums show accidents. They are no proof against someone who can change the folder.
 - **A run that was killed leaves half-written files**, named `tmp….part`, and never takes one for a
   backup. The next `snapshot` removes those that are more than a day old.
@@ -202,7 +207,7 @@ transport the ecosystem's existing continuance automation already uses
 (`rclone` → an `onedrive:` remote). After `rclone config` once:
 
 ```sh
-rclone copy "$ELI_RUNTIME_SNAPSHOTS" onedrive:DominionLabs/eli-instance/state
+rclone copy "$ELI_RUNTIME_SNAPSHOTS" onedrive:DominionLabs/eli-instance/state  # and its files in sums
 rclone copy onedrive:DominionLabs/eli-instance/handoffs /tmp/handoffs
 ```
 
