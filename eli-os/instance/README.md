@@ -43,7 +43,7 @@ The design splits the instance into two halves:
 ├── telemetry\    telemetry-<log>-<host>-<ts>.jsonl  ← rotated telemetry copies
 ├── repo\         eli-<host>.bundle  ← git bundle: HEAD and every branch, one per machine
 ├── handoffs\     next_session_handoff_<date>_<time>_<host>.md  ← session handoffs (newest wins)
-├── sums\         <file>.sha256  ← size and SHA-256 of each copy and note
+├── sums\         <file>.sha256  ← size and SHA-256 of each copy, bundle and note
 ├── bootstrap.ps1                            ← sets up a new machine; copied with each snapshot
 └── instance.json                            ← manifest: ports, paths, versions
 ```
@@ -92,10 +92,17 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>_<time>_<host>
   - *no fingerprint here*, as on a new machine, or one that can't be read: it says "not
     checked" and goes on. Compare the SHA-256 it shows with the one in the file of that
     name on the machine that made the bundle.
+  - *damaged*, as when it was cut short: `restore` names the next good one and exits 1, after
+    restoring the databases. It compares the size and SHA-256 in `sums\`. A bundle from an older
+    `snapshot.py` has none there, but it ends in a checksum of its own, which covers all of it but
+    the list of branches. An older `snapshot.py` that saves over a newer one's bundle leaves the
+    wrong sum beside it, so update every copy of it on a machine.
+    While a new bundle syncs, another machine can see it beside the old sum and call it damaged for
+    that while.
   - While a new bundle takes the place of the old one the file holds both fingerprints, so that
     one of them fits whenever it is stopped.
-  - *changed*: the bundle isn't used, and the next one is tried. If the machine that made it has the new SHA-256 in its file, copy that file here
-    and run it again.
+  - *changed*: the bundle isn't used, and the next one is tried. `restore` exits 1. If the machine
+    that made it has the new SHA-256 in its file, copy that file here and run it again.
 - **A copy that isn't whole is not restored.** A sync that stops halfway, or a disk fault, can
   leave a file that looks fine. `snapshot` keeps the size and SHA-256 of each copy in `sums\`, and
   `restore` compares them before it touches what is in the local runtime:
@@ -107,9 +114,8 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>_<time>_<host>
     `restore` uses neither, but the rest of the folder may not have synced either.
   - *A copy without a sum*, from an older `snapshot.py` or not synced yet, is judged by what is in
     it, and `restore` says so. A missing end is noticed there, a changed byte isn't.
-  - `status` compares every database and log copy, lists the damaged ones under `damaged`, and
-    then exits 1. Those without a sum are under `not_checked` as well. Bundles aren't in it: `restore`
-    and `bootstrap.ps1` look at those.
+  - `status` compares every database and log copy, looks at every bundle, lists the damaged ones
+    under `damaged`, and then exits 1. Copies without a sum are under `not_checked` as well.
   - `handoff --read` shows a note that was changed since, and says so: you may have edited it.
   - The sums show accidents. They are no proof against someone who can change the folder.
 - **A run that was killed leaves half-written files**, named `tmp….part`, and never takes one for a

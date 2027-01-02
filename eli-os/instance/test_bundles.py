@@ -51,6 +51,8 @@ class Setup:
             SimpleNamespace(Name=p.name, BaseName=p.stem, FullName=str(p)) for p in s.bundles()]),
         "try { $Hash =": lambda s: s.v.update(Hash=s.hash(s.v["Bundle"])),
         "try { $Made =": lambda s: s.v.update(Made=snapshot.fingerprints(Path(s.v["Mark"]))),
+        "$Heads = @(git -C $Runtime": lambda s: s.git("git -C $Runtime bundle list-heads $Bundle", into="Heads"),
+        "$Heads = @(git -C $RepoDir": lambda s: s.git("git -C $RepoDir bundle unbundle $Bundle", into="Heads"),
         "$Rest =": lambda s: s.v.update(Rest=", ".join(f.Name for f in s.v["Found"] if f.Name != s.v["Used"])),
     }
 
@@ -122,9 +124,11 @@ class Setup:
     def filled(self, folder):
         return os.listdir(folder)
 
-    def git(self, line):
+    def git(self, line, into=None):
         r = subprocess.run([self.fill(w) for w in shlex.split(line)], env=self.env, capture_output=True, text=True)
         self.v["LASTEXITCODE"] = r.returncode
+        if into:
+            self.v[into] = r.stdout.splitlines()
 
     def say(self, text):
         self.said.append(text)
@@ -455,7 +459,7 @@ class BundleTests(unittest.TestCase):
         self.assertIn("eli-a.bundle not checked", self.setup_script("a"))
         out, err = self.tool("a", "restore")
         self.assertEqual(len(out["restored"]), 1)
-        self.assertRegex(err, "^warn: .+ could not be compared with what was saved: .+\nwarn: this machine had no backup of its own. "
+        self.assertRegex(err, "^warn: .+ made this bundle, and it isn't here. .+\nwarn: .+ could not be compared with what was saved: .+\nwarn: this machine had no backup of its own. "
                               "Taken: state-eli_memory-a-.+, from a\n$")
         self.backup("a")
         self.assertEqual(len(self.names()), 2)  # the old one is left alone
@@ -520,6 +524,37 @@ class BundleTests(unittest.TestCase):
         self.assertFalse(self.repo("x").exists())
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), outer_refs)
 
+    def test_a_bundle_cut_so_early_that_git_sees_an_empty_repo_is_named_and_the_next_one_tried(self):
+        self.new_repo("a")
+        lost = self.commit("a", "not-pushed")
+        good = self.backup("a")[0]
+        cut = self.folder / "eli-x.bundle"
+        for size in (0, 16, 40, 61):
+            with self.subTest(size):
+                cut.write_bytes((self.folder / good).read_bytes()[:size])
+                if self.repo("x").exists():
+                    remove(self.repo("x"))
+                self.assertIn("eli-x.bundle is damaged", self.setup_script("x"))
+                self.assertEqual(self.refs("x")["refs/heads/not-pushed"], lost)
+                self.assertIn("eli-x.bundle is damaged", self.setup_script("x"))  # a repo that is there is left as it is
+
+    def test_a_cut_bundle_is_never_taken_for_a_repo_that_is_there(self):
+        self.new_repo("github")
+        self.new_repo("a")
+        self.backup("a")
+        self.setup_script("x")  # it has all but the branch below
+        self.commit("a", "rescued")
+        good = self.folder / self.backup("a")[0]
+        whole = good.read_bytes()
+        end = whole.index(b"PACK")
+        cut = self.folder / "eli-x.bundle"
+        for size in sorted({*range(20, end + 14, 9), end - 1, end, len(whole) - 1}):
+            with self.subTest(size, end=end):
+                cut.write_bytes(whole[:size])
+                said = self.setup_script("x")
+                self.assertRegex(said, "eli-x.bundle (is damaged|could not be read into the repo)")
+                self.assertIn(f"refs/remotes/bundle/{good.stem}/rescued", self.refs("x"))
+
     def test_a_bundle_that_cannot_be_read_is_named_and_the_next_one_tried(self):
         self.new_repo("a")
         self.backup("a")
@@ -564,7 +599,7 @@ class BundleTests(unittest.TestCase):
             self.setup_script("x")
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), "")
         (self.repo("x") / ".git").mkdir()  # as a clone that was killed may leave it
-        self.assertIn("not every branch came out", self.setup_script("x"))
+        self.assertIn("could not be read into the repo", self.setup_script("x"))
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), "")
         remove(self.repo("x"))
         self.repo("x").mkdir()  # an empty one is fine

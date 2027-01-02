@@ -68,6 +68,11 @@ foreach ($File in $Found) {
         Write-Warning "$($File.Name) CHANGED: it doesn't fit the fingerprint at $Mark, so it is not used. Its SHA-256 is $Hash. If that is the one in $MarkName on the machine that made it, copy that file to $Mark and run this again."
         continue
     }
+    $Heads = @(git -C $Runtime bundle list-heads $Bundle)
+    if (-not $Heads) {  # git would make an empty repo of one that is cut short early, and call that a success
+        Write-Warning "$($File.Name) is damaged: git finds no branch in it. The next one is tried, and GitHub last."
+        continue
+    }
     # What a bundle brings goes beside what is here, as bundle/<its name>/<branch>. Nothing there is
     # removed or replaced, so a branch that was rescued once stays, and is in the next bundle.
     $Beside = "refs/remotes/bundle/$($File.BaseName)"
@@ -80,6 +85,12 @@ foreach ($File in $Found) {
         # A clone has one branch of its own. Bring all of them, or the next snapshots would lose them.
         git -C $RepoDir fetch --no-prune --update-head-ok $Bundle "refs/heads/*:refs/heads/*" "refs/remotes/*:$Beside/*"
     } else {
+        # A fetch reads nothing of a bundle whose commits are all here, so one that is cut short would pass.
+        $Heads = @(git -C $RepoDir bundle unbundle $Bundle)
+        if ($LASTEXITCODE) {
+            Write-Warning "$($File.Name) could not be read into the repo, see git's message above. It may be cut short. The next one is tried."
+            continue
+        }
         git -C $RepoDir fetch --no-prune $Bundle "refs/remotes/origin/*:$Beside/origin/*"
         if ($LASTEXITCODE) {
             Write-Warning "not every branch that $($File.Name) has from GitHub came out, see git's message above. One that was rewritten there since an earlier run stays as it was here, and nothing needs to be done."
