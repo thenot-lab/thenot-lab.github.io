@@ -343,20 +343,22 @@ def file_hash(path):
 @contextlib.contextmanager
 def one_at_a_time(runtime):
     """Two snapshots at once could each find the old bundle safe to replace. SQLite's lock is used because it
-    works on every system and ends with the program, however that ends."""
-    con, file = None, runtime / "snapshot.lock"
+    works on every system and ends with the program, however that ends. Gives what is wrong with the lock."""
+    con, file, wrong = None, runtime / "snapshot.lock", None
     try:
         os.close(os.open(file, os.O_CREAT | os.O_WRONLY, 0o600))
         con = sqlite3.connect(file, timeout=LOCK_SECONDS)
         con.execute("BEGIN IMMEDIATE")
-    except (OSError, sqlite3.Error) as e:
-        if "locked" in str(e):
+    except OSError as e:
+        wrong = f"{e}. Check that {runtime} can be written to"
+    except sqlite3.Error as e:
+        if str(e) == "database is locked":
             con.close()
             raise SystemExit(f"error: another snapshot of {runtime} is still running after {LOCK_SECONDS} "
                              "seconds. Nothing was saved. Run this again when it is done") from None
-        # the folder takes no files: what can be saved still is, and the rest is reported
+        wrong = f"{e}: {file}. It holds nothing, so delete it when no snapshot is running"
     try:
-        yield
+        yield wrong
     finally:
         if con:
             con.close()
@@ -395,16 +397,19 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
     bundle = (core / "repo").resolve() / f"eli-{me}.bundle"
     stash = ["--glob=refs/stash*"] if with_stash else []  # a pattern, so having none is no error
     with part_file(bundle.parent) as tmp, part_file(runtime) as new_mark:
-        r = git("bundle", "create", tmp, "HEAD", "--branches", "--remotes", *stash)
+        r = git("bundle", "create", tmp, "HEAD", "--glob=refs/heads/*", "--glob=refs/remotes/*", *stash)
+        # not --branches: that leaves out one that shares its name with a tag, and says nothing
         if r.returncode:
             raise RepoNotSaved(f"git made no bundle of {repo}: {r.stderr.strip()}")
+        if not whole(tmp):
+            raise RepoNotSaved(f"{repo} is damaged: git can't read back the bundle that it made. Run `git fsck` in it")
         Path(new_mark).write_text(f"{file_hash(tmp)}  {bundle.name}\n", encoding="utf-8")
         if bundle.exists():
             old = heads(bundle)  # none if it can't be read
             found = git("cat-file", "--batch-check", text="".join(f"{c}^{{commit}}\n" for c in old)).stdout
             lost = old - {ln.split()[0] for ln in found.splitlines() if " commit " in ln}
             for other in bundle.parent.glob(f"eli-{me}_*.bundle"):
-                if lost & heads(other) and whole(other):
+                if re.fullmatch(BUNDLE_NAME, other.name) and lost & heads(other) and whole(other):
                     lost -= heads(other)
             if not old or lost:
                 kept = bundle.with_name(f"eli-{me}_{stamp()}.bundle")
@@ -630,7 +635,7 @@ def main(argv):
                          "be written to and has room, then run this again") from None
 
 
-def save(core, runtime, argv):
+def save(core, runtime, argv, no_lock):
     repo = argv[argv.index("--repo") + 1] if "--repo" in argv else Path(__file__).resolve().parents[2]
     chosen = env_path("ELI_MEMORY_DB")  # a bad one stops here, before anything is saved
     known = not machine(runtime, make=True).endswith("_")
@@ -646,6 +651,8 @@ def save(core, runtime, argv):
         with part_file(core) as tmp:  # so that the core alone is enough to set up a machine
             shutil.copyfile(Path(__file__).with_name("bootstrap.ps1"), tmp)
             atomic_publish(tmp, core / "bootstrap.ps1")
+        if no_lock:
+            raise RepoNotSaved(f"two snapshots can't be kept apart: {no_lock}")
         bundle = snapshot_repo(core, runtime, repo, with_stash="--with-stash" in argv[2:])
     except RepoNotSaved as e:
         missing.append(f"the repo was not backed up, and a bundle made earlier is left as it is: {e}")
@@ -674,8 +681,8 @@ def run(argv):
     core, runtime = core_dir(), runtime_dir()
 
     if cmd == "snapshot":
-        with one_at_a_time(runtime):
-            return save(core, runtime, argv)
+        with one_at_a_time(runtime) as no_lock:
+            return save(core, runtime, argv, no_lock)
     elif cmd == "restore":
         source = argv[argv.index("--from") + 1] if "--from" in argv else None
         result = restore_state(core, runtime, force="--force" in argv[2:], source=source)

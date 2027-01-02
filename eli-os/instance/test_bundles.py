@@ -293,6 +293,49 @@ class BundleTests(unittest.TestCase):
         self.run_git("clone", "-q", "--bare", str(kept), str(self.root / "whole"))
         self.assertIn(lost, self.heads(kept.name))
 
+    def test_a_lock_that_cannot_be_used_is_said_and_leaves_the_old_bundle(self):
+        self.new_repo("a")
+        good = (self.folder / self.backup("a")[0]).read_bytes()
+        lock = self.root / "a" / "snapshot.lock"
+        lock.write_bytes(b"not a database at all" * 99)
+        for make, why in ((lambda: None, "delete it when no snapshot is running"),
+                          (lambda: (lock.unlink(), lock.mkdir()), "Check that")):
+            make()
+            self.commit("a", f"more-{len(why)}")
+            name, err = self.backup("a", ok=False)
+            self.assertIsNone(name)
+            self.assertRegex(err, f"INCOMPLETE: the repo was not backed up.*two snapshots can't be kept apart.*{why}")
+            self.assertEqual((self.folder / self.names()[0]).read_bytes(), good)
+            self.assertEqual(len(self.names()), 1)
+        lock.rmdir()
+        self.backup("a")
+
+    def test_a_damaged_repo_does_not_replace_a_good_bundle(self):
+        self.new_repo("a")
+        (self.repo("a") / "file").write_bytes(os.urandom(3000))
+        self.git("a", "add", "file")
+        self.git("a", "commit", "-q", "-m", "a file")
+        self.git("a", "gc", "-q")
+        good = (self.folder / self.backup("a")[0]).read_bytes()
+        pack, = (self.repo("a") / ".git" / "objects" / "pack").glob("*.pack")
+        pack.chmod(0o600)
+        data = bytearray(pack.read_bytes())
+        data[len(data) // 2] ^= 255
+        pack.write_bytes(data)
+        self.assertIn("BACKUP INCOMPLETE", self.backup("a", ok=False)[1])
+        self.assertEqual((self.folder / self.names()[0]).read_bytes(), good)
+
+    def test_a_branch_that_shares_its_name_is_saved_too(self):
+        self.new_repo("github")
+        self.git("github", "branch", "-q", "dep")
+        self.run_git("clone", "-q", str(self.github), str(self.repo("a")))
+        made = [self.commit("a", b) for b in ("work", "origin/dep", "deep/er")]
+        self.git("a", "tag", "work", "main")
+        name, err = self.backup("a")
+        self.assertEqual(err, "")
+        for commit in made:
+            self.assertIn(commit, self.heads(name))
+
     def test_two_snapshots_never_run_at_once_on_one_machine(self):
         self.new_repo("a")
         runtime = self.root / "a"
@@ -493,6 +536,14 @@ class BundleTests(unittest.TestCase):
             self.setup_script("b")
             refs = self.refs("b")
             self.assertEqual(refs[f"refs/remotes/bundle/{name}/origin/not-pushed"], lost)
+        self.git("github", "checkout", "-q", "not-pushed")  # rewritten on GitHub, as Dependabot does
+        self.git("github", "commit", "-q", "--amend", "--allow-empty", "-m", "better")
+        self.git("a", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        self.backup("a")
+        said = self.setup_script("b")
+        self.assertIn("nothing needs to be done", said)
+        self.assertNotIn("Keep that file", said)
+        self.assertEqual(self.refs("b"), refs)
         self.backup("b")
         self.setup_script("b")
         own = Path([n for n in self.names() if n != f"{name}.bundle"][0]).stem

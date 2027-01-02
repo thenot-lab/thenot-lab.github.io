@@ -80,7 +80,11 @@ foreach ($File in $Found) {
         # A clone has one branch of its own. Bring all of them, or the next snapshots would lose them.
         git -C $RepoDir fetch --no-prune --update-head-ok $Bundle "refs/heads/*:refs/heads/*" "refs/remotes/*:$Beside/*"
     } else {
-        git -C $RepoDir fetch --no-prune $Bundle "refs/heads/*:$Beside/*" "refs/remotes/origin/*:$Beside/origin/*"
+        git -C $RepoDir fetch --no-prune $Bundle "refs/remotes/origin/*:$Beside/origin/*"
+        if ($LASTEXITCODE) {
+            Write-Warning "not every branch that $($File.Name) has from GitHub came out, see git's message above. One that was rewritten there since an earlier run stays as it was here, and nothing needs to be done."
+        }
+        git -C $RepoDir fetch --no-prune $Bundle "refs/heads/*:$Beside/*"
     }
     if ($LASTEXITCODE) {
         Write-Warning "not every branch came out of $Bundle. Keep that file, and see git's message above. One that was rewritten since an earlier run is rejected: to take it, give the one that is here a branch of its own, remove it with git branch -rd, and run this again."
