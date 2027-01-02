@@ -135,7 +135,7 @@ def classify(request, policy):
         "project": project_key(project),
         "task_type": request.get("task_type"),
         "risk_flags": [flag_name(f) for f in flags],
-        "interactive": request.get("interactive", True),
+        "interactive": bool(request.get("interactive", True)),
         "input_length": len(text),
     }
     if not features["task_type"]:
@@ -424,10 +424,16 @@ def write_telemetry(record, path=None):
             f.write(line.encode())
 
 
+def _is_count(n):
+    """Whether n can be a number of tokens. One past a trillion is a broken line or answer, and adding
+    it up would spoil the day's total or raise. NaN is none either."""
+    return type(n) in (int, float) and 0 <= n <= 10 ** 12
+
+
 def _count(usage, name):
     """One token count from the API's usage, where 100.0 is one too; None if it isn't a count."""
     n = usage.get(name) if isinstance(usage, dict) else None
-    return int(n) if type(n) in (int, float) and n >= 0 and n % 1 == 0 else None
+    return int(n) if _is_count(n) and n % 1 == 0 else None
 
 
 def _tokens(usage):
@@ -563,10 +569,14 @@ def top_tier_share(path=None):
 
 def call_tokens(rec):
     """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and
-    output, of every attempt, and the max_tokens of a try whose cost is unknown."""
-    return (rec.get("unknown_tokens") or 0) + sum(
+    output, of every attempt, and the max_tokens of a try whose cost is unknown. ValueError if one
+    of them isn't a count."""
+    counts = [rec.get("unknown_tokens") or 0] + [
         tokens.get(kind) or 0 for tokens in (rec.get("tokens") or {}, *(rec.get("other_attempts") or ()))
-        for kind in ("in", "out", "cached", "cache_written"))
+        for kind in ("in", "out", "cached", "cache_written")]
+    if not all(map(_is_count, counts)):
+        raise ValueError("a token count that is none")
+    return sum(counts)
 
 
 def tokens_used_today(project, path=None):
@@ -797,7 +807,10 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(_RequestReader(self.connection))
 
     def _reply(self, code, obj):
-        body = json.dumps(obj, indent=2).encode()
+        try:
+            body = json.dumps(obj, indent=2).encode()
+        except RecursionError:  # the API's answer is nested too deep to write; its text is not
+            body = json.dumps({**obj, "response": {"error": "nested too deep to pass on"}}, indent=2).encode()
         self.connection.settimeout(READ_SECONDS)  # the reply's own, however long the model took
         try:
             self.send_response(code)

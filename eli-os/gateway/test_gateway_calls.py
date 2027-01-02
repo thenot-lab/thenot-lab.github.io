@@ -407,6 +407,10 @@ class OtherAttemptTests(CallsTestCase):
         self.assertEqual(self.logged()["other_attempts"], [])
         self.assertEqual(gateway.tokens_used_today("consulting"), 2 * (412 + 264))
 
+    def test_a_count_from_the_api_that_is_none_is_a_cost_unknown(self):
+        logged = self.logged(input_tokens=10 ** 400, output_tokens=3)
+        self.assertEqual((logged["tokens"]["in"], logged["cost_unknown"]), (0, True))
+
     def test_an_odd_list_of_attempts_loses_no_answer(self):
         none = {"in": 0, "out": 0, "cached": 0, "cache_written": 0}
         for odd in (None, "xy", 7, {"a": 1}):
@@ -434,6 +438,26 @@ class LogLineTests(CallsTestCase):
         self.assertEqual(gateway.tokens_used_today("companionbot"), 10)
         with mock.patch.object(gateway, "_SHARE_CACHE", {}):
             self.assertEqual(gateway.top_tier_share(), 1)
+
+    def test_a_count_that_is_none_spoils_no_total(self):
+        good = {"ts": datetime.now(timezone.utc).isoformat(), "record": "model_call", "project": "companionbot"}
+        lines = [{**good, "tokens": {"in": 5}}] + [{**good, "tokens": {"in": 0.5, "out": odd}} for odd in (
+            10 ** 309, 10 ** 4000, float("nan"), float("inf"), -10 ** 15, "9", [1], True)] + [
+            {**good, "unknown_tokens": -7}, {**good, "other_attempts": [{"in": float("nan")}]}, {**good, "tokens": {"in": 5}}]
+        self.log.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        self.assertEqual(gateway.tokens_used_today("companionbot"), 10)
+
+    def test_an_answer_nested_too_deep_still_brings_its_text(self):
+        deep = []
+        for _ in range(100_000):
+            deep = [deep]
+        caller = mock.Mock()
+        gateway.Handler._reply(caller, 200, {"decision": {"tier": "top"}, "response": {"content": deep}, "text": "PAID"})
+        self.assertEqual(json.loads(caller.wfile.write.call_args[0][0])["text"], "PAID")
+
+    def test_what_the_caller_sends_as_interactive_is_only_yes_or_no(self):
+        for value, kept in (([[[]]], True), ([], False), (None, False), (True, True), ("no", True)):
+            self.assertIs(gateway.route({"task_type": "chat", "interactive": value}, self.policy)["features"]["interactive"], kept)
 
     def test_an_id_that_is_a_list_never_reaches_the_log(self):
         for field in ("request_id", "session_id", "task_id", "node_id"):

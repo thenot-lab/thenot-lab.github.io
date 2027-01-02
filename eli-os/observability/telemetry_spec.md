@@ -39,6 +39,12 @@ One record per model call (node), appended to a JSONL log.
 }
 ```
 
+A line that isn't such a record is left out: it can't be read, a token count isn't a
+number from 0 to a trillion, or a field the dashboard uses isn't the text or the yes or no
+shown here (a missing one is fine). The dashboard and the
+review say how many they left out. The gateway reads only the project, the time and the
+counts for a daily ceiling, so it still counts a line whose other fields are odd.
+
 `cost_usd` and `confidence` are `number | null`. `null` means **not yet
 computed** — cost pricing lands with the utilization work, and `confidence` is
 populated only when a model self-reports it. Producers emit a number once it's
