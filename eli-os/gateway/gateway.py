@@ -424,6 +424,15 @@ def write_telemetry(record, path=None):
             f.write(line.encode())
 
 
+def _reply_text(obj):
+    """A reply as JSON. An answer of the API that is nested too deep to write is left out; its text,
+    which was paid for, is not."""
+    try:
+        return json.dumps(obj, indent=2)
+    except RecursionError:
+        return json.dumps({**obj, "response": {"error": "nested too deep to pass on"}}, indent=2)
+
+
 def _is_count(n):
     """Whether n can be a number of tokens. One past a trillion is a broken line or answer, and adding
     it up would spoil the day's total or raise. NaN is none either."""
@@ -569,14 +578,12 @@ def top_tier_share(path=None):
 
 def call_tokens(rec):
     """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and
-    output, of every attempt, and the max_tokens of a try whose cost is unknown. ValueError if one
-    of them isn't a count."""
+    output, of every attempt, and the max_tokens of a try whose cost is unknown. One that isn't a
+    count adds nothing, and the others still do."""
     counts = [rec.get("unknown_tokens") or 0] + [
         tokens.get(kind) or 0 for tokens in (rec.get("tokens") or {}, *(rec.get("other_attempts") or ()))
         for kind in ("in", "out", "cached", "cache_written")]
-    if not all(map(_is_count, counts)):
-        raise ValueError("a token count that is none")
-    return sum(counts)
+    return sum(filter(_is_count, counts))
 
 
 def tokens_used_today(project, path=None):
@@ -605,7 +612,7 @@ def tokens_used_today(project, path=None):
                 offset += len(line)
                 try:
                     rec = _log_line(line)
-                    if rec["record"] == "model_call" and rec["ts"][:10] == day and not rec.get("dry_run"):
+                    if rec["record"] == "model_call" and rec["ts"][:10] == day and rec.get("dry_run") is not True:
                         used[project_key(rec["project"])] += call_tokens(rec)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # a broken line, or one that isn't a record
@@ -807,10 +814,7 @@ class Handler(BaseHTTPRequestHandler):
         self.rfile = io.BufferedReader(_RequestReader(self.connection))
 
     def _reply(self, code, obj):
-        try:
-            body = json.dumps(obj, indent=2).encode()
-        except RecursionError:  # the API's answer is nested too deep to write; its text is not
-            body = json.dumps({**obj, "response": {"error": "nested too deep to pass on"}}, indent=2).encode()
+        body = _reply_text(obj).encode()
         self.connection.settimeout(READ_SECONDS)  # the reply's own, however long the model took
         try:
             self.send_response(code)
@@ -943,9 +947,7 @@ def main(argv):
     elif len(argv) >= 3 and argv[1] == "complete":
         request = json.loads(argv[2])
         decision, response = complete(request, policy)
-        print(json.dumps({"decision": decision, "response": response,
-                          "text": extract_text(response)},
-                         indent=2))
+        print(_reply_text({"decision": decision, "response": response, "text": extract_text(response)}))
     else:
         print(__doc__)
         return 1

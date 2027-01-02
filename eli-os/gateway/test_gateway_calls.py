@@ -444,8 +444,10 @@ class LogLineTests(CallsTestCase):
         lines = [{**good, "tokens": {"in": 5}}] + [{**good, "tokens": {"in": 0.5, "out": odd}} for odd in (
             10 ** 309, 10 ** 4000, float("nan"), float("inf"), -10 ** 15, "9", [1], True)] + [
             {**good, "unknown_tokens": -7}, {**good, "other_attempts": [{"in": float("nan")}]}, {**good, "tokens": {"in": 5}}]
+        lines += [{**good, "tokens": {"in": 900_000_000}}, {**good, "tokens": {"in": 7, "out": -1}},
+                  {**good, "tokens": {"in": 2}, "dry_run": "false"}, {**good, "tokens": {"in": 1}, "dry_run": True}]
         self.log.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
-        self.assertEqual(gateway.tokens_used_today("companionbot"), 10)
+        self.assertEqual(gateway.tokens_used_today("companionbot"), 10 + 8 * 0.5 + 900_000_000 + 7 + 2)
 
     def test_an_answer_nested_too_deep_still_brings_its_text(self):
         deep = []
@@ -454,6 +456,10 @@ class LogLineTests(CallsTestCase):
         caller = mock.Mock()
         gateway.Handler._reply(caller, 200, {"decision": {"tier": "top"}, "response": {"content": deep}, "text": "PAID"})
         self.assertEqual(json.loads(caller.wfile.write.call_args[0][0])["text"], "PAID")
+        with mock.patch.object(gateway, "complete", return_value=({"tier": "top"}, {"content": [{"type": "text", "text": "PAID", "x": deep}]})), \
+                mock.patch("sys.stdout", io.StringIO()) as said:
+            gateway.main(["gateway.py", "complete", "{}"])
+        self.assertEqual(json.loads(said.getvalue())["text"], "PAID")
 
     def test_what_the_caller_sends_as_interactive_is_only_yes_or_no(self):
         for value, kept in (([[[]]], True), ([], False), (None, False), (True, True), ("no", True)):
@@ -468,6 +474,11 @@ class LogLineTests(CallsTestCase):
                             self.complete(**{field: value}, dry_run=practice)
         self.assertFalse(self.log.exists())
         self.assertEqual(len(self.api.seen), 0)
+        for value in ("s-1", 7, 7.5, None):
+            self.complete(session_id=value, dry_run=True)
+            self.assertEqual(self.records()[-1]["session_id"], value)
+        with self.assertRaises(gateway.CallerError):
+            gateway.Handler._answer(mock.Mock(path="/route"), b"[" * 200_000)
 
 
 class PracticeRunTests(CallsTestCase):

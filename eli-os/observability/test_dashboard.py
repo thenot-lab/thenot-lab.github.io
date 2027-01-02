@@ -84,7 +84,8 @@ class SignalTests(unittest.TestCase):
             {"model": [], "escalated": True}, {"escalation_trigger": [], "escalated": True},
             {"tokens": {"in": 0.5, "out": 10 ** 309}}, {"tokens": {"in": 10 ** 4000}}, {"tokens": {"in": -1}},
             {"tokens": "abc"}, {"tokens": {"in": "9"}}, {"tokens": {"in": float("nan")}}, {"tokens": [1]},
-            {"tokens": []}, {"tokens": ""}, {"other_attempts": {}}, {"dry_run": "false"}, {"cache_hit": 1},
+            {"tokens": {"in": True}}, {"tokens": {"cached": -1}}, {"tokens": {"cache_written": "1"}},
+            {"record": "gate", "principal": {}}, {"tokens": []}, {"tokens": ""}, {"other_attempts": {}}, {"dry_run": "false"}, {"cache_hit": 1},
             {"escalated": "no"}, {"cost_unknown": []}, {"other_attempts": {"a": 1}}, {"other_attempts": [3]}, {"other_attempts": [{"model": [], "out": 1}]},
             {"unknown_tokens": "many"}, {"record": "gate", "decision": []}, {"record": "gate", "kind": {}},
             {"record": "gate", "kind": "rbac_denial", "principal": []})]
@@ -106,12 +107,16 @@ class SignalTests(unittest.TestCase):
             log = Path(tmp) / "t.jsonl"
             log.write_text("[]\n" + json.dumps(model_call("haiku", "claude-haiku-4-5")) + "\n", encoding="utf-8")
             self.assertEqual(len(dashboard.load_records(log)), 1)
-        broken.write.assert_called()
+            broken.write.assert_called()
+            with mock.patch("sys.stderr", None):  # a program without a console
+                self.assertEqual(len(dashboard.load_records(log)), 1)
 
     def test_a_service_known_by_a_number_is_still_counted(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "t.jsonl"
-            log.write_text((json.dumps(gate("rbac_denial", principal=1001)) + "\n") * 3, encoding="utf-8")
+            log.write_text((json.dumps(gate("rbac_denial", principal=1001)) + "\n") * 3
+                           + json.dumps(model_call("haiku", "claude-haiku-4-5", tokens={"in": 2e8, "out": 1.0})) + "\n", encoding="utf-8")
+            self.assertEqual(len(dashboard.load_records(log)), 4)
             self.assertIn("permission", [s["type"] for s in review.generate_suggestions(dashboard.load_records(log))])
 
     def test_a_broken_byte_or_a_byte_order_mark_loses_no_record(self):  # the gateway counts both too
