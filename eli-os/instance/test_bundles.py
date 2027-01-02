@@ -50,7 +50,7 @@ class Setup:
         "$Found =": lambda s: s.v.update(Found=[
             SimpleNamespace(Name=p.name, BaseName=p.stem, FullName=str(p)) for p in s.bundles()]),
         "try { $Hash =": lambda s: s.v.update(Hash=s.hash(s.v["Bundle"])),
-        "try { $Made =": lambda s: s.v.update(Made=snapshot.first_word(Path(s.v["Mark"]))),
+        "try { $Made =": lambda s: s.v.update(Made=snapshot.fingerprints(Path(s.v["Mark"]))),
         "$Rest =": lambda s: s.v.update(Rest=", ".join(f.Name for f in s.v["Found"] if f.Name != s.v["Used"])),
     }
 
@@ -100,7 +100,8 @@ class Setup:
         for a, b in ((r"Get-ChildItem -LiteralPath (\S+) -Force \| Select-Object -First 1", r"s.filled(\1)"),
                      (r"Test-Path -LiteralPath (\$\w+|\(.+?\))", r"os.path.lexists(\1)"),
                      (r"Join-Path (\S+) ([\0$]\w*)", r"os.path.join(\1, \2)"),
-                     (r"(\S+) -match (\0)", r"re.search(\2, \1)"), (r"-eq", "=="), (r"-(not|and|or)\b", r"\1"),
+                     (r"([^\s(]\S*) -match (\0)", r"s.match(\1, \2)"), (r"(\$\w+) -contains (\$\w+)", r"\2 in \1"),
+                     (r"-eq", "=="), (r"-(not|and|or)\b", r"\1"),
                      (r"\$null", "None"), (r"\$false", "False"), (r"\$(\w+)", r"s.v['\1']")):
             text = re.sub(a, b, text)
         return re.sub("\0", lambda m: f"s.fill({strings.pop(0)[1:-1]!r})", text)
@@ -114,6 +115,9 @@ class Setup:
             return snapshot.file_hash(file)
         except OSError:
             return None
+
+    def match(self, value, pattern):  # of a list it gives those that fit
+        return [v for v in (value if isinstance(value, list) else [value]) if re.search(pattern, v)]
 
     def filled(self, folder):
         return os.listdir(folder)
