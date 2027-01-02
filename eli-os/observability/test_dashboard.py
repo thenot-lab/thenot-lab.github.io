@@ -7,6 +7,9 @@ Offline: synthetic telemetry records; no network.
 """
 
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,8 +69,23 @@ class SignalTests(unittest.TestCase):
     def test_a_line_that_is_no_record_is_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "telemetry.jsonl"
-            log.write_text('[]\n7\nnull\n"x"\n{"record":"model_call","project":[]}\n{"broken\n' + json.dumps(model_call("opus", "claude-opus-4-8")))
+            log.write_text('[]\n7\nnull\n"x"\n{"record":"model_call","project":[]}\n{"broken\n' + json.dumps(model_call("opus", "claude-opus-4-8")),
+                           encoding="utf-8")
             self.assertEqual(dashboard.compute_signals(dashboard.load_records(log))["total_calls"], 1)
+
+    def test_a_broken_byte_or_a_byte_order_mark_loses_no_record(self):  # the gateway counts both too
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "telemetry.jsonl"
+            line = json.dumps(model_call("opus", "claude-opus-4-8", "?")).encode()
+            log.write_bytes(b"\xef\xbb\xbf" + line + b"\n" + line.replace(b"?", b"\xff") + b"\n")
+            self.assertEqual(dashboard.compute_signals(dashboard.load_records(log))["by_project"], {"?": 1, "\ufffd": 1})
+
+    def test_counts_that_are_missing_do_not_stop_the_page_or_the_review(self):
+        nulls = dict.fromkeys(("in", "out", "cached", "cache_written"))
+        recs = [dict(model_call("opus", "claude-opus-4-8", "consulting"), tokens=tokens, other_attempts=others)
+                for tokens, others in ((None, None), (nulls, []), ({}, [nulls]))]
+        self.assertIn("$0.0000</strong>.", dashboard.render_html(dashboard.compute_signals(recs)))
+        review.generate_suggestions(recs)
 
     def test_escalation_mix_counts_triggers(self):
         recs = [model_call("top", "claude-fable-5", escalated=True,
@@ -80,6 +98,115 @@ class SignalTests(unittest.TestCase):
                                        gate("confirmation_pause", "paused")])
         self.assertEqual(s["gate_decisions"]["denied"], 1)
         self.assertEqual(s["gate_decisions"]["paused"], 1)
+
+
+class PriceTests(unittest.TestCase):
+    """What a call cost, and whether the total is whole."""
+
+    def cost(self, **more):
+        rec = {**model_call("top", "claude-fable-5", tokens={"in": 1_000_000, "out": 0, "cached": 0}), **more}
+        return dashboard.estimate_cost(rec)
+
+    def test_a_call_is_charged_at_the_rate_of_the_model_that_answered(self):
+        self.assertEqual(self.cost(model_answered="claude-opus-4-8"), 5)
+        self.assertEqual(self.cost(model_answered="claude-opus-4-8-20260115"), 5)  # a dated id is the same model
+        for unknown in ({}, {"model_answered": None}):  # older records, failed calls
+            self.assertEqual(self.cost(**unknown), 10)
+
+    def test_a_model_without_a_price_makes_the_total_partial_and_is_named(self):
+        recs = [model_call("opus", "claude-opus-4-8"), dict(model_call("opus", "claude-opus-4-8"), model_answered="new<1>"),
+                model_call("haiku", None), model_call("haiku", ["odd"])]
+        signals = dashboard.compute_signals(recs)
+        self.assertEqual(signals["unpriced_models"], {"new<1>": 1, "(no model named)": 1, "['odd']": 1})
+        page = dashboard.render_html(signals)
+        self.assertIn("$0.0175</strong> (partial: no price is listed for (no model named), [&#x27;odd&#x27;], new&lt;1&gt;)", page)
+        for place in ("estimated spend (partial)", "cost by project (partial)", "cost by day (partial)"):
+            self.assertIn(place, page)
+        self.assertNotIn("partial", dashboard.render_html(dashboard.compute_signals(recs[:1])))
+
+
+    def test_the_rates_are_those_on_anthropics_pricing_page(self):  # as of January 1, 2027
+        self.assertEqual(dashboard.MODEL_RATES, {
+            "claude-haiku-4-5": (1, 5), "claude-sonnet-5": (2, 10), "claude-opus-4-8": (5, 25), "claude-fable-5": (10, 50)})
+
+    def test_an_attempt_that_declined_is_priced_if_it_was_surely_charged(self):
+        answered = dict(model_call("top", "claude-fable-5", tokens={"in": 1_000_000, "out": 0}), model_answered="claude-opus-4-8")
+        for attempt, cost, note in (
+                ({"model": "claude-fable-5", "in": 1_000_000, "out": 100_000}, 20, ""),
+                ({"model": "claude-fable-5", "in": 1_000_000, "out": 0}, 5,
+                 " (partial: 1 declined attempt(s) may have been charged too)"),
+                ({"model": "new", "in": 1_000_000, "out": 100_000}, 5, " (partial: no price is listed for new)")):
+            with self.subTest(attempt=attempt):
+                signals = dashboard.compute_signals([dict(answered, other_attempts=[attempt])])
+                self.assertEqual((signals["est_cost_total_usd"], dashboard.cost_note(signals)), (cost, note))
+        both = dashboard.compute_signals([dict(answered, model_answered="x", other_attempts=[{"model": "x", "in": 1, "out": 0}])])
+        self.assertEqual(dashboard.cost_note(both), " (partial: no price is listed for x; 1 declined attempt(s) may have been charged too)")
+
+    def test_a_failed_call_without_tokens_cost_nothing_and_leaves_the_total_whole(self):
+        failed = dict(model_call("opus", "new", outcome="failed"), tokens={"in": 0, "out": 0, "cached": 0})
+        self.assertEqual(dashboard.cost_note(dashboard.compute_signals([failed, dict(failed, tokens=None)])), "")
+        for paid in (dict(failed, outcome="ok"), dict(failed, tokens={"in": 1})):
+            self.assertIn("no price is listed for new", dashboard.cost_note(dashboard.compute_signals([paid])))
+
+
+class DemoTests(unittest.TestCase):
+    def test_the_demo_says_its_calls_are_practice_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "out.html"
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+            env.update(LC_ALL="C", PYTHONCOERCECLOCALE="0", TMPDIR=tmp, TEMP=tmp)
+            run = subprocess.run([sys.executable, "-X", "utf8=0", str(Path(dashboard.__file__).parents[1] / "demo.py"),
+                                  "--html", str(page)], env=env, capture_output=True, encoding="utf-8", timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("=== Eli OS end-to-end (practice runs, shown as if real) ===", run.stdout)
+            self.assertIn("4 model call(s), practice runs, shown as if real. Estimated", page.read_text(encoding="utf-8"))
+
+
+class PracticeRunTests(unittest.TestCase):
+    def test_practice_runs_change_no_figure_and_are_only_counted_as_left_out(self):
+        real = [model_call("haiku", "claude-haiku-4-5", cache_hit=True), gate("confirmation_pause", "paused")]
+        practice = [dict(r, dry_run=True) for r in (
+            *[model_call("top", "no-price", "practice", escalated=True, trigger="policy", outcome="failed")] * 9,
+            gate("content_filter"))]
+        signals = dashboard.compute_signals(real + practice)
+        self.assertEqual(signals, {**dashboard.compute_signals(real), "practice_runs": 9})
+        self.assertIn("1 model call(s), 9 practice run(s) left out", dashboard.render_html(signals))
+
+    def test_practice_runs_alone_give_no_shares_and_no_alerts(self):
+        signals = dashboard.compute_signals([dict(model_call("top", "claude-fable-5"), dry_run=True)])
+        self.assertEqual((signals["top_tier_share"], signals["cache_hit_rate"]), (None, None))
+        self.assertFalse(signals["top_tier_alert"] or signals["cache_alert"])
+
+    def test_the_review_leaves_them_out(self):
+        recs = [dict(model_call("top", "claude-fable-5", "site_devtools", escalated=True, trigger="x",
+                                tokens={"in": 300_000, "out": 0, "cached": 0}), dry_run=True)] * 5
+        recs += [dict(gate("rbac_denial"), dry_run=True)] * 3
+        self.assertEqual(review.generate_suggestions(recs), [])
+        recs += [model_call("top", "claude-fable-5", cache_hit=True)]
+        [only] = review.generate_suggestions(recs)
+        self.assertEqual(only["evidence"], {"route_reason": "rule:top", "count": 1})
+
+    def test_an_older_record_has_no_mark_and_counts(self):
+        recs = [model_call("haiku", "claude-haiku-4-5"), dict(model_call("haiku", "claude-haiku-4-5"), dry_run=False)]
+        self.assertEqual(dashboard.compute_signals(recs)["total_calls"], 2)
+
+
+class EncodingTests(unittest.TestCase):
+    def test_the_page_is_the_same_whatever_the_machines_own_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log, page = Path(tmp) / "telemetry.jsonl", Path(tmp) / "out.html"
+            lines = [json.dumps(model_call("opus", "mod\u00e8le", "caf\u00e9"), ensure_ascii=False),
+                     json.dumps(model_call("opus", "claude-opus-4-8", "\ud800")), "\u00ff"]
+            log.write_bytes("\n".join(lines).encode() + b"\xff\n")
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+            env.update(LC_ALL="C", PYTHONIOENCODING="ascii", PYTHONCOERCECLOCALE="0")
+            run = subprocess.run([sys.executable, "-X", "utf8=0", dashboard.__file__, str(log), str(page)],
+                                 env=env, capture_output=True, encoding="utf-8", timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("(2 calls, top-tier 0.0%, est $0.0175 (partial: no price is listed for mod\\xe8le))", run.stdout)
+            text = page.read_bytes().decode("utf-8")
+            for part in ("<h1>Eli OS \u2014 Telemetry", "<td>caf\u00e9</td>", "for mod\u00e8le)", "<td>&#55296;</td>"):
+                self.assertIn(part, text)
 
 
 class HtmlTests(unittest.TestCase):

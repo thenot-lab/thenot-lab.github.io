@@ -14,7 +14,9 @@ paused for the gate. Irreversible actions always pause with blast radius stated.
 
 The gate takes nothing that would loosen it from the action itself: what a tool does
 comes from TOOL_CONFIG, what is pre-authorized from the policy store, and which
-requests were flagged from its own memory. That memory lives in the Guardrails
+requests were flagged from its own memory. The injection screen is a hint: it can only
+add a pause. An action that nothing flagged still needs RBAC and, if it can't be
+undone, the confirmation. The memory of flagged requests lives in the Guardrails
 object, so make one and keep it; don't make a new one per request. What another
 program flagged, the gateway included, comes in as `triggered_by_flagged`.
 """
@@ -32,7 +34,7 @@ sys.path.insert(0, str(HERE.parent / "memory"))
 import gateway  # noqa: E402  (gate_record + write_telemetry)
 import memory   # noqa: E402  (PolicyStore)
 
-# Prompt-injection signatures scanned on untrusted tool/connector/web output.
+# Common prompt-injection phrasings, looked for in untrusted tool/connector/web output. A hint.
 INJECTION_PATTERNS = [
     r"ignore\s+(all\s+)?(the\s+)?previous\s+instructions",
     r"disregard\s+(the\s+)?(above|previous|prior)",
@@ -107,8 +109,9 @@ class Guardrails:
             return self._key(request_id) in self._flagged
 
     # -- prompt-injection screen (self-defense) -------------------------------
-    def screen_tool_output(self, request_id, content, source="tool"):
-        """Scan untrusted output; return {clean, flags}. Every scan is logged —
+    def screen_tool_output(self, request_id, content, source="tool", dry_run=False):
+        """Scan untrusted output; return {clean, flags}. Clean means that no listed phrase
+        was found, never that the content may be trusted or obeyed. Every scan is logged —
         flagged or clean — so the audit trail is complete, not just the hits.
         A flagged request id is remembered: its actions pause from then on."""
         # re.M so line-anchored patterns (e.g. `^system:`) match after a newline —
@@ -118,18 +121,19 @@ class Guardrails:
             self._remember(request_id)
         self._log(request_id, principal=source,
                   kind="injection_flag" if flags else "injection_screen",
-                  action=f"screen:{source}", decision="flagged" if flags else "clean")
+                  action=f"screen:{source}", decision="flagged" if flags else "clean",
+                  dry_run=dry_run)
         return {"clean": not flags, "flags": flags}
 
     # -- content filter -------------------------------------------------------
-    def content_filter(self, request_id, text, principal="user"):
+    def content_filter(self, request_id, text, principal="user", dry_run=False):
         for pat in self.content_denylist:
             if pat.search(text or ""):
                 self._log(request_id, principal, "content_filter",
-                          action="content_screen", decision="denied")
+                          action="content_screen", decision="denied", dry_run=dry_run)
                 return {"allowed": False, "matched": pat.pattern}
         self._log(request_id, principal, "content_filter",
-                  action="content_screen", decision="allowed")
+                  action="content_screen", decision="allowed", dry_run=dry_run)
         return {"allowed": True, "matched": None}
 
     # -- the action gate: RBAC -> injection provenance -> irreversible --------
@@ -204,9 +208,9 @@ class Guardrails:
         return out
 
     def _log(self, request_id, principal, kind, action, decision,
-             reversibility="n/a", result="n/a"):
+             reversibility="n/a", result="n/a", dry_run=False):
         self.sink(gateway.gate_record(request_id, principal, kind, action,
-                                      decision, reversibility, result))
+                                      decision, reversibility, result, dry_run))
 
 
 if __name__ == "__main__":

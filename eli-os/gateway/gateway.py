@@ -36,10 +36,14 @@ complete() checks the input with observability/guardrails.py and the project's d
 token ceiling before it spends anything, and checks the answer before handing it over.
 """
 
+import contextlib
 import hmac
+import io
 import json
+import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -58,13 +62,14 @@ API_VERSION = "2023-06-01"
 # server-side fallback re-serves the request on Opus 4.8 in the same call.
 FALLBACK_BETA = "server-side-fallback-2026-06-01"
 DEFAULT_MAX_TOKENS = 16000
-RETRYABLE = {429, 500, 529}
+RETRY_AFTER_MAX = 60.0  # seconds: the longest wait the API can ask of us
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "observability"))  # for _guardrails()
 POLICY_PATH = Path(os.environ.get("ELI_MODEL_TREE", HERE.parent / "routing" / "model_tree.json"))
 TELEMETRY_PATH = Path(os.environ.get("ELI_TELEMETRY", "telemetry.jsonl"))
 MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on POST bodies
+READ_SECONDS = 30  # for a caller to send a whole request, and again to take the reply
 
 # Serializes JSONL appends so concurrent ThreadingHTTPServer requests can't
 # interleave partial lines (which would then break top_tier_share parsing).
@@ -91,7 +96,7 @@ KEYWORD_TASK_TYPES = [
 
 
 def load_policy(path=POLICY_PATH):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -175,8 +180,8 @@ def route(request, policy):
     overrides = policy.get("project_overrides", {}).get(features["project"] or "", {})
     if features["project"] and not _listed(features["project"], policy):
         decision["alerts"].append(f"unknown_project:{features['project']!r}")
-        _log_private(decision, f"no table lists the project {features['project']!r}, so it has "
-                               "no daily ceiling and no escalation_only")
+        _log_private(decision, f"no table lists the project {features['project']!r}: give it a "
+                               "daily ceiling in memory/policy_seed.json")
     resolved = None
     if features["task_type"] in overrides:
         resolved = _resolve_override(overrides[features["task_type"]])
@@ -298,10 +303,27 @@ def build_payload(decision, request):
 
 class CallerError(RuntimeError):
     """A failure whose text we wrote ourselves, so it is safe to show the caller."""
+    own_text = True  # orchestration/task_graph.py shows the text of such an error only
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib would repeat the headers, the API key among them, to wherever a redirect points."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None  # the redirect then comes back as an HTTPError
+
+
+_open = urllib.request.build_opener(_NoRedirects).open
+
+
+def _retryable(error):
+    """Whether an HTTPError is worth another try, by the rules on Anthropic's error page."""
+    advice = error.headers.get("x-should-retry")
+    return advice == "true" if advice in ("true", "false") else error.code in (408, 409, 429) or error.code >= 500
 
 
 def call_model(decision, request, api_key=None, max_retries=2):
-    """POST /v1/messages via stdlib urllib, with retry on 429/5xx."""
+    """POST /v1/messages via stdlib urllib, with retry: see _retryable()."""
     if request.get("dry_run"):
         return {"dry_run": True, "payload": build_payload(decision, request)}
     api_key = (api_key or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
@@ -319,12 +341,14 @@ def call_model(decision, request, api_key=None, max_retries=2):
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(API_URL, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=600) as resp:
+            with _open(req, timeout=600) as resp:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
             _log_private(decision, f"HTTP {e.code}: {e.read().decode(errors='replace')}")
-            last_err = CallerError(f"the model API answered HTTP {e.code}")
-            if e.code not in RETRYABLE or attempt == max_retries:
+            last_err = CallerError(f"the model API answered HTTP {e.code}" + (
+                ", a redirect; the gateway follows none, because it would pass the API key on"
+                if 300 <= e.code < 400 else ""))
+            if not _retryable(e) or attempt == max_retries:
                 raise last_err from e
             time.sleep(_retry_after(e.headers.get("retry-after"), attempt))
         except urllib.error.URLError as e:
@@ -336,19 +360,19 @@ def call_model(decision, request, api_key=None, max_retries=2):
 
 
 def _retry_after(header, attempt):
-    """Retry-After is delta-seconds or an HTTP-date; fall back to backoff."""
+    """Seconds to wait. Retry-After is delta-seconds or an HTTP-date, and counts up to
+    RETRY_AFTER_MAX. One that is missing, in the past or no real number gives our own backoff."""
     backoff = 2 ** (attempt + 1)
     if not header:
         return backoff
     try:
-        return float(header)
+        wait = float(header)
     except ValueError:
-        pass
-    try:
-        delta = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
-        return max(0.0, min(delta, 60.0))  # clamp to a sane ceiling
-    except (TypeError, ValueError):
-        return backoff
+        try:
+            wait = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return backoff
+    return min(wait, RETRY_AFTER_MAX) if 0 <= wait < math.inf else backoff  # NaN fails this too
 
 
 def _block_text(content):
@@ -375,7 +399,8 @@ def write_telemetry(record, path=None):
     line = json.dumps(record, separators=(",", ":")) + "\n"
     # Lock + a single write() keeps concurrent appends from interleaving.
     with _TELEMETRY_LOCK:
-        with open(path, "ab+") as f:
+        # A new log is for its owner alone; one that is there keeps the mode it has.
+        with open(path, "ab+", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             if f.tell():  # a full disk can cut a line short: don't write onto the end of it
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
@@ -389,11 +414,28 @@ def _count(usage, name):
     return n if type(n) is int and n > 0 else 0
 
 
+def _tokens(usage):
+    """The four token counts of one attempt. The API's input_tokens leaves out the input it wrote
+    to or read from the cache."""
+    return {"in": _count(usage, "input_tokens"), "out": _count(usage, "output_tokens"),
+            "cached": _count(usage, "cache_read_input_tokens"),
+            "cache_written": _count(usage, "cache_creation_input_tokens")}
+
+
+def _other_attempts(usage):
+    """The attempts before the one that answered: a model that declined, before its fallback. The
+    API lists every attempt in usage.iterations, in order; its own counts are the last one's."""
+    attempts = usage.get("iterations") if isinstance(usage, dict) else None
+    return [{"model": a["model"] if isinstance(a.get("model"), str) else None, **_tokens(a)}
+            for a in (attempts[:-1] if isinstance(attempts, list) else []) if isinstance(a, dict)]
+
+
 def model_call_record(decision, request, response, latency_ms, outcome="ok",
                       escalation_trigger=None, guardrail_flags=("not_checked",)):
     """One record per model call — observability/telemetry_spec.md schema."""
     usage = response.get("usage") if isinstance(response, dict) else None
-    cached = _count(usage, "cache_read_input_tokens")
+    tokens = _tokens(usage)
+    answered = response.get("model") if isinstance(response, dict) else None
     return {
         "ts": datetime.now(timezone.utc).isoformat(),
         "record": "model_call",
@@ -403,17 +445,15 @@ def model_call_record(decision, request, response, latency_ms, outcome="ok",
         "node_id": request.get("node_id"),
         "project": decision["features"]["project"],
         "tier": decision["tier"],
-        "model": decision["model"],
+        "model": decision["model"],  # the one asked for; a fallback can answer in its place
+        "model_answered": answered if isinstance(answered, str) else None,
         "route_reason": decision["route_reason"],
         "escalated": escalation_trigger is not None,
         "escalation_trigger": escalation_trigger,
         "tools_used": [],
-        # The API's input_tokens leaves out the input it wrote to or read from the cache.
-        "tokens": {"in": _count(usage, "input_tokens"),
-                   "out": _count(usage, "output_tokens"),
-                   "cached": cached,
-                   "cache_written": _count(usage, "cache_creation_input_tokens")},
-        "cache_hit": cached > 0,
+        "tokens": tokens,
+        "other_attempts": _other_attempts(usage),
+        "cache_hit": tokens["cached"] > 0,
         "batch": False,  # how it was sent: call_model() has no Batch API path yet
         "batch_requested": decision["batch"],
         "latency_ms": latency_ms,
@@ -422,11 +462,12 @@ def model_call_record(decision, request, response, latency_ms, outcome="ok",
         "confidence": None,
         "guardrail_flags": list(guardrail_flags),
         "outcome": outcome,
+        "dry_run": bool(request.get("dry_run")),  # a practice run: no count or alert includes it
     }
 
 
 def gate_record(request_id, principal, kind, action, decision_str,
-                reversibility="n/a", result="n/a"):
+                reversibility="n/a", result="n/a", dry_run=False):
     """Gate/action event — the audit-trail record for non-model-call moments."""
     return {
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -439,11 +480,18 @@ def gate_record(request_id, principal, kind, action, decision_str,
         "reversibility": reversibility,
         "decision": decision_str,
         "result": result,
+        "dry_run": dry_run,
     }
 
 
+def _log_line(line):
+    """One line of the log, as observability/dashboard.py reads it too: a broken byte spoils its own
+    character and not the record, and a byte order mark is skipped. ValueError if it isn't JSON."""
+    return json.loads(line.decode("utf-8-sig", "replace"))
+
+
 def top_tier_share(path=None):
-    """Fraction of logged model calls routed to the top tier; None if no log.
+    """Fraction of logged model calls routed to the top tier, dry runs left out; None if there are none.
 
     Cached by (mtime, size): a health-probe storm or a burst of top-tier
     routes re-reads the JSONL only when it has actually changed since the last
@@ -464,10 +512,10 @@ def top_tier_share(path=None):
         total = top = 0
         for line in f:
             try:
-                rec = json.loads(line)
+                rec = _log_line(line)
             except ValueError:
                 continue
-            if not isinstance(rec, dict) or rec.get("record") != "model_call":
+            if not isinstance(rec, dict) or rec.get("record") != "model_call" or rec.get("dry_run"):
                 continue
             total += 1
             top += rec.get("tier") == "top"
@@ -477,9 +525,10 @@ def top_tier_share(path=None):
 
 
 def call_tokens(rec):
-    """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and output."""
-    tokens = rec.get("tokens") or {}
-    return sum(tokens.get(kind) or 0 for kind in ("in", "out", "cached", "cache_written"))
+    """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and
+    output, of every attempt."""
+    return sum(tokens.get(kind) or 0 for tokens in (rec.get("tokens") or {}, *(rec.get("other_attempts") or ()))
+               for kind in ("in", "out", "cached", "cache_written"))
 
 
 def tokens_used_today(project, path=None):
@@ -507,8 +556,8 @@ def tokens_used_today(project, path=None):
                     break  # another program is still writing it
                 offset += len(line)
                 try:
-                    rec = json.loads(line)
-                    if rec["record"] == "model_call" and rec["ts"][:10] == day:
+                    rec = _log_line(line)
+                    if rec["record"] == "model_call" and rec["ts"][:10] == day and not rec.get("dry_run"):
                         used[project_key(rec["project"])] += call_tokens(rec)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # a broken line, or one that isn't a record
@@ -565,15 +614,15 @@ def _texts(value):
 
 def _check(decision, where, *content):
     """Run the content filter and the injection screen. Returns the call's guardrail_flags."""
-    request_id = decision["request_id"]
+    request_id, dry_run = decision["request_id"], decision["dry_run"]
     flags = []
     try:
         # Blocks are also read joined, as extract_text() joins them for the caller.
         text = "\n".join(_texts(content) + [_block_text(c) for c in content])
         guard = _guardrails()
-        if not guard.content_filter(request_id, text)["allowed"]:
+        if not guard.content_filter(request_id, text, dry_run=dry_run)["allowed"]:
             flags.append("content_filter")
-        if not guard.screen_tool_output(request_id, text, source=where)["clean"]:
+        if not guard.screen_tool_output(request_id, text, source=where, dry_run=dry_run)["clean"]:
             flags.append("injection_suspected")
             decision["alerts"].append(f"injection_suspected:{where}")
     except Exception as e:  # noqa: BLE001 — whatever broke, the check did not run
@@ -613,20 +662,22 @@ def _over_ceiling(decision):
 def _refuse(decision, kind, why):
     """Log a request that is not sent, and answer it."""
     _log_gate(gate_record(decision["request_id"], "gateway", kind,
-                          f"model_call:{decision['features']['project']}", "denied"))
+                          f"model_call:{decision['features']['project']}", "denied",
+                          dry_run=decision["dry_run"]))
     return decision, {"error": why}
 
 
 def complete(request, policy):
     """Route → check → call model → check → write telemetry. Returns (decision, response).
 
-    Writes one `model_call` record for every call it makes or tries (a dry_run stands
-    in for a real call and still logs). A request the checks refuse is never sent: it
+    Writes one `model_call` record for every call it makes or tries (a dry_run logs one too,
+    marked `dry_run` and left out of every count). A request the checks refuse is never sent: it
     gets a `gate` record instead, and {"error": ...} as its response.
     Route-only callers use `route()` directly and write nothing, so
     exploration traffic doesn't pollute top_tier_share / budget metrics.
     """
     decision = route(request, policy)
+    decision["dry_run"] = bool(request.get("dry_run"))
     flags = _check(decision, "input", request.get("system"), request.get("prompt"))
     if "not_checked" in flags:
         return _refuse(decision, "guardrails_not_run", "the guardrails could not run, so nothing was "
@@ -661,7 +712,7 @@ def complete(request, policy):
         if "content_filter" in found:
             response = {"error": "the content filter withheld the answer; the call was made and paid for"}
         flags += [f for f in found if f not in flags]
-        if not call_tokens(record):
+        if not any(record["tokens"].values()):
             _log_private(decision, "the API gave no token counts, so the daily ceiling can't count this call")
     record["guardrail_flags"] = flags or ["none"]
     try:
@@ -678,16 +729,42 @@ LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1)(?::\d+)?", re.I)
 LOCAL_ORIGIN = re.compile(r"https?://(?:localhost|127\.0\.0\.1)(?::\d+)?", re.I)
 
 
+class _RequestReader(io.RawIOBase):
+    """A caller's socket, read for READ_SECONDS in all: a byte now and then buys no more time."""
+
+    def __init__(self, sock):
+        self.sock, self.ends = sock, time.monotonic() + READ_SECONDS
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        left = self.ends - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the request took too long")
+        self.sock.settimeout(left)
+        return self.sock.recv_into(buffer)
+
+
 class Handler(BaseHTTPRequestHandler):
     policy = None
 
+    def setup(self):  # one connection is one request here: the server speaks HTTP/1.0
+        super().setup()
+        self.rfile = io.BufferedReader(_RequestReader(self.connection))
+
     def _reply(self, code, obj):
         body = json.dumps(obj, indent=2).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.connection.settimeout(READ_SECONDS)  # the reply's own, however long the model took
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError as e:  # the caller hung up or stopped reading, so there is no one to tell
+            if obj.get("text") is not None and not obj["decision"]["dry_run"]:
+                _log_private(obj["decision"], f"the answer was paid for but not delivered: {type(e).__name__} {str(e)!r}")
 
     def _refused(self, needs_token=False):
         """Answer and return True if this request may not go on.
@@ -724,6 +801,13 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(404, {"error": "unknown path"})
 
     def do_POST(self):
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._reply(411, {"error": "send the body whole, with a Content-Length and no Transfer-Encoding"})
+            with contextlib.suppress(OSError):  # a caller that is still sending may miss a reply that ends in a reset
+                self.connection.shutdown(socket.SHUT_WR)
+                while self.rfile.read(65536):
+                    pass
+            return
         try:
             length = int(self.headers.get("Content-Length", 0))
             if length < 0:
@@ -734,15 +818,22 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY_BYTES:
             self._reply(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"})
             return
-        body = self.rfile.read(length)  # read first, or the client may miss the refusal
+        try:
+            body = self.rfile.read(length)  # read first, or the client may miss the refusal
+        except socket.timeout:
+            self._reply(408, {"error": f"the request did not arrive in {READ_SECONDS} seconds"})
+            return
+        except ConnectionError:
+            body = b""
+        if len(body) < length:  # the caller hung up: what came may be valid JSON all the same
+            self._reply(400, {"error": "the body ended before its Content-Length"})
+            return
         if self._refused(needs_token=self.path == "/complete"):
             return
         try:
             self._reply(*self._answer(body))
         except CallerError as e:
             self._reply(400, {"error": str(e)})
-        except ConnectionError:
-            raise  # the caller hung up, so there is no one to answer
         except Exception as e:  # noqa: BLE001 — whatever broke, the caller gets an answer
             _log_private({"request_id": None}, f"{self.path[:80]!r} failed: {type(e).__name__} {str(e)!r}")
             self._reply(500, {"error": "the gateway could not handle this request; "
@@ -768,6 +859,10 @@ class Handler(BaseHTTPRequestHandler):
         pass  # telemetry JSONL is the log of record
 
 
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128  # callers that may wait to be let in; the default is 5
+
+
 def main(argv):
     policy = load_policy()
     if len(argv) >= 2 and argv[1] == "serve":
@@ -779,7 +874,7 @@ def main(argv):
                 return 1
             port = int(argv[idx + 1])
         Handler.policy = policy
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        server = Server(("127.0.0.1", port), Handler)
         print(f"eli-os gateway on http://127.0.0.1:{port}  (policy v{policy.get('version')})")
         server.serve_forever()
     elif len(argv) >= 3 and argv[1] == "route":
@@ -802,4 +897,6 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="backslashreplace")  # a console without the character shows its code
     sys.exit(main(sys.argv))

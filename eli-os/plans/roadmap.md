@@ -120,12 +120,12 @@ guardrails gate → dashboard + feedback review over the shared telemetry log.
 
 | Phase | Module(s) | Tests |
 |-------|-----------|-------|
-| 1 | `gateway/gateway.py` | 94 |
-| 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 13 |
-| 3 | `orchestration/task_graph.py` | 13 |
+| 1 | `gateway/gateway.py` | 120 |
+| 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 14 |
+| 3 | `orchestration/task_graph.py` | 16 |
 | 4 | `protocol/guardian.py` + `playbooks/` | 9 |
-| 5 | `observability/guardrails.py` | 27 |
-| 6 | `observability/dashboard.py`, `observability/review.py` | 18 |
+| 5 | `observability/guardrails.py` | 29 |
+| 6 | `observability/dashboard.py`, `observability/review.py` | 31 |
 | 7 | `deploy/` (launcher, BRA.Y.AI entry, systemd unit) | — (smoke: serve → `/healthz` → telemetry) |
 | 8 | `instance/` (snapshot.py, bootstrap.ps1) | 34 (and smoke: snapshot → wipe → restore → handoff) |
 

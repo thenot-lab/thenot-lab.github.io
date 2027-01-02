@@ -16,12 +16,14 @@ One record per model call (node), appended to a JSONL log.
   "node_id": "string",
   "project": "companionbot | eli_guardian | consulting | site_devtools",
   "tier": "haiku | sonnet | opus | top",
-  "model": "resolved model id",
+  "model": "resolved model id, the one asked for",
+  "model_answered": "the model the API says wrote the answer | null",
   "route_reason": "which rule/override/escalation selected the tier",
   "escalated": false,
   "escalation_trigger": "null | self_reported_confidence | iterations_without_convergence | conflicting_outputs_across_runs | constraint_conflict_detected | policy",
   "tools_used": ["web_search", "drive", "data_fetcher:access_logs", "..."],
   "tokens": { "in": 0, "out": 0, "cached": 0, "cache_written": 0 },
+  "other_attempts": [{ "model": "a model that declined", "in": 0, "out": 0, "cached": 0, "cache_written": 0 }],
   "cache_hit": true,
   "batch": false,
   "batch_requested": false,
@@ -29,7 +31,8 @@ One record per model call (node), appended to a JSONL log.
   "cost_usd": 0.0,
   "confidence": 0.0,
   "guardrail_flags": ["none | not_checked | injection_suspected | irreversible_gate | rbac_denied | content_filter"],
-  "outcome": "ok | retried | failed"
+  "outcome": "ok | retried | failed",
+  "dry_run": false
 }
 ```
 
@@ -44,6 +47,29 @@ averages down).
 Input read from the cache is `cached`, and input written to it is `cache_written`
 (older records don't have it). The dashboard prices them at 1, 0.1 and 1.25 times the
 model's input rate. A count the API didn't give is 0.
+
+`model_answered` differs from `model` when a fallback answered (`../gateway/README.md`), or
+when the API adds a date to the name. It is null for a failed call and a practice run. The
+dashboard charges a call at the rate of the model that answered, and where a record doesn't
+say, at the rate of the one asked for. A model with no rate in `dashboard.py` adds nothing to
+the cost, so the page then calls its totals partial and names the models. A failed call
+without tokens adds nothing and doesn't make them partial.
+
+`other_attempts` holds the attempts before the one that answered, from the API's
+`usage.iterations`; `tokens` is the answering attempt alone. It is empty when the first model
+answered, and older records don't have it. Anthropic charges each attempt at the rate of the
+model that ran it. One that declined partway (`out` above 0) is always charged, so the dashboard
+prices it. One that declined before it wrote anything is charged for some reasons and not for
+others, so the dashboard leaves it out and calls its totals partial.
+
+A byte that isn't UTF-8 spoils only its own character: the gateway and the dashboard both keep
+the record if the line is still JSON, so its tokens count. Both skip a byte order mark.
+
+`dry_run: true` marks a practice run, which sent nothing. Gate records carry the mark too.
+Marked records are left out of every count, share, rate, cost, ceiling, alert and suggestion;
+the dashboard only says how many runs it left out. Records from before the mark existed don't
+have it. Nothing in them tells a practice run for certain, so they all count as real, as
+they did before.
 
 `guardrail_flags` says what was really checked. `none` means the content filter and
 the injection screen ran and found nothing; `not_checked` means they didn't run. The
@@ -73,7 +99,8 @@ get their own record type in the same JSONL stream:
   "action": "tool + operation (e.g. deploy_hook:trigger, drive:delete), screen:<where>, or model_call:<project>",
   "reversibility": "reversible | irreversible | n/a",
   "decision": "allowed | denied | paused | confirmed | aborted | clean | flagged",
-  "result": "ok | failed | n/a"
+  "result": "ok | failed | n/a",
+  "dry_run": false
 }
 ```
 
@@ -112,8 +139,8 @@ Every request passes these before and after the model call:
    gateway's `injection_suspected` on as `triggered_by_flagged` in each action of that
    request, because its gate has a memory of its own. The gateway screens the whole
    input and the answer. It still sends flagged text, because no tool goes with the
-   call, and says so in the decision's `alerts`. The screen is a hint; the action gate
-   is the control.
+   call, and says so in the decision's `alerts`. The screen is a hint; RBAC and the
+   action gate are the control, whether or not it flagged anything.
 4. **Irreversible-action gate** — any tool tagged `irreversible` (deploy,
    delete, external send, credential use) pauses for confirmation with the
    blast radius stated (`brain-stack/CLAUDE.global.md#safety`). No exceptions
@@ -130,8 +157,8 @@ The gateway's `complete()` runs 2 and 3. 1 and 4 are `check_action()` in
 before a call (a missing policy store, say), nothing is sent and the caller is told.
 
 **Daily token ceiling.** Before a paid call the gateway adds up the project's tokens
-(`in` + `out` + `cached` + `cache_written`) in this log since 00:00 UTC, and refuses once
-the ceiling is reached. Cached input counts in full, whatever its price. The
+(`in` + `out` + `cached` + `cache_written`, of `other_attempts` too) in this log since 00:00 UTC,
+and refuses once the ceiling is reached. Cached input counts in full, whatever its price. The
 call that crosses it goes through, and so do calls already under way. If the log
 can't be read, a project with a ceiling is refused with an error that says why, since
 a limit nobody can check is no limit; a project without one goes on. A project whose

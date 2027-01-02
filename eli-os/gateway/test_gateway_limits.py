@@ -50,7 +50,7 @@ class LimitsTestCase(unittest.TestCase):
                       mock.patch.object(gateway, "_GUARD", None, create=True),
                       mock.patch.object(gateway, "_UNLOGGED", Counter(), create=True),
                       mock.patch.object(memory, "DEFAULT_POLICY_SEED", self.seed),
-                      mock.patch.object(gateway.urllib.request, "urlopen", self.urlopen),
+                      mock.patch.object(gateway, "_open", self.urlopen),
                       mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "FAKE-KEY-0001"}),
                       mock.patch("sys.stderr", self.stderr)):
             patch.start()
@@ -58,7 +58,7 @@ class LimitsTestCase(unittest.TestCase):
         self.policy = gateway.load_policy()
 
     def set_policy(self, **policies):
-        self.seed.write_text(json.dumps({**SEED, "policies": {**SEED["policies"], **policies}}))
+        self.seed.write_text(json.dumps({**SEED, "policies": {**SEED["policies"], **policies}}), encoding="utf-8")
 
     def complete(self, **request):
         request = {"project": "companionbot", "task_type": "persona_chat", "prompt": "hi",
@@ -66,10 +66,10 @@ class LimitsTestCase(unittest.TestCase):
         return gateway.complete(request, self.policy)
 
     def records(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
 
     def write_log(self, *records):
-        with open(self.log, "a") as f:
+        with open(self.log, "a", encoding="utf-8") as f:
             f.writelines(json.dumps(r) + "\n" for r in records)
 
     def start_log_over(self):
@@ -202,7 +202,7 @@ class GuardrailTests(LimitsTestCase):
         for prompt, expected in (("hi", '"dry_run": true'), ("launch codes", "nothing was sent")):
             run = subprocess.run([sys.executable, str(gateway.HERE / "gateway.py"), "complete",
                                   json.dumps({"task_type": "chat", "prompt": prompt, "dry_run": True})],
-                                 env=env, capture_output=True, text=True, timeout=60)
+                                 env=env, capture_output=True, encoding="utf-8", timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn(expected, run.stdout)
         self.assertEqual([r["record"] for r in self.records()], ["model_call", "gate"])
@@ -330,7 +330,7 @@ class DailyCeilingTests(LimitsTestCase):
     def test_lines_that_are_no_records_are_skipped(self):
         self.log.write_text('{"broken\n[]\n7\nnull\n{"record": "model_call"}\n'
                             + json.dumps(call(tokens=None)) + "\n" + json.dumps(call(project=["x"])) + "\n"
-                            + json.dumps({**call(), "tokens": "x"}) + "\n")
+                            + json.dumps({**call(), "tokens": "x"}) + "\n", encoding="utf-8")
         self.write_log(call(tokens=499_999))
         self.assertNotIn("error", self.complete()[1])
         self.assertIn("error", self.complete()[1])
@@ -338,7 +338,7 @@ class DailyCeilingTests(LimitsTestCase):
     def test_a_replaced_log_is_counted_afresh(self):
         self.write_log(call(tokens=500_000), call(tokens=1))
         self.assertIn("error", self.complete()[1])
-        self.log.write_text("")
+        self.log.write_text("", encoding="utf-8")
         self.write_log(call(tokens=5))
         self.assertEqual(gateway.tokens_used_today("companionbot"), 5)
 
@@ -346,14 +346,14 @@ class DailyCeilingTests(LimitsTestCase):
         self.write_log(call(tokens=500))
         self.assertEqual(gateway.tokens_used_today("companionbot"), 500)
         new = self.log.with_name("new.jsonl")
-        new.write_text((json.dumps(call(tokens=1)) + "\n") * 9)
+        new.write_text((json.dumps(call(tokens=1)) + "\n") * 9, encoding="utf-8")
         os.replace(new, self.log)
         self.assertEqual(gateway.tokens_used_today("companionbot"), 9)
 
     def test_a_half_written_line_is_counted_once_it_is_whole(self):
         line = json.dumps(call(tokens=7)) + "\n"
         for part, expected in ((line[:20], 0), (line[20:], 7), (line, 14)):
-            with open(self.log, "a") as f:
+            with open(self.log, "a", encoding="utf-8") as f:
                 f.write(part)
             self.assertEqual(gateway.tokens_used_today("companionbot"), expected)
 

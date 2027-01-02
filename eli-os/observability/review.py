@@ -25,8 +25,8 @@ def generate_suggestions(records, policy_store=None):
     """Return a list of concrete change suggestions grounded in telemetry."""
     policy = policy_store or memory.PolicyStore()
     signals = dashboard.compute_signals(records)
-    calls = [r for r in records if r.get("record") == "model_call"]
-    gates = [r for r in records if r.get("record") == "gate"]
+    calls = dashboard.real_calls(records)
+    gates = [r for r in records if r.get("record") == "gate" and not r.get("dry_run")]
     suggestions = []
     target = policy.top_tier_share_target() or 0.10
 

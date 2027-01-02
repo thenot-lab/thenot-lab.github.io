@@ -61,7 +61,7 @@ class RoutingTests(unittest.TestCase):
 
     @mock.patch("sys.stderr", new=io.StringIO())  # "typo" is logged every time
     def test_every_known_flag_beats_every_project_rule(self):
-        seed = json.loads((Path(gateway.HERE).parent / "memory" / "policy_seed.json").read_text())
+        seed = json.loads((Path(gateway.HERE).parent / "memory" / "policy_seed.json").read_text(encoding="utf-8"))
         names = {"high_impact_decision", "security_critical_output",
                  *seed["policies"]["force_top_tier_review_when"]}
         self.assertEqual(len(names), 5)
@@ -132,7 +132,7 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(decision["features"]["project"], "companionbot")
                 self.assertEqual((decision["tier"], decision["alerts"]),
                                  ("opus", ["escalation_only:top_tier_not_allowed,used_opus"]))
-        seed = json.loads((Path(gateway.HERE).parent / "memory" / "policy_seed.json").read_text())
+        seed = json.loads((Path(gateway.HERE).parent / "memory" / "policy_seed.json").read_text(encoding="utf-8"))
         for name in (*self.policy["project_overrides"],
                      *seed["policies"]["budgets"]["per_project_daily_token_ceiling"]):
             self.assertEqual(name, name.strip().lower())  # or no request would find it
@@ -250,7 +250,7 @@ class TelemetryTests(unittest.TestCase):
         gateway.complete({"project": "eli_guardian",
                           "task_type": "finding_triage_dedup",
                           "dry_run": True}, self.policy)
-        lines = Path(self.tmp.name).read_text().strip().split("\n")
+        lines = Path(self.tmp.name).read_text(encoding="utf-8").strip().split("\n")
         self.assertEqual(len(lines), 1)
         rec = json.loads(lines[0])
         for field in ("ts", "record", "request_id", "project", "tier", "model",
@@ -267,7 +267,7 @@ class TelemetryTests(unittest.TestCase):
         for flags in (["output_is_security_critical"], []):
             gateway.complete({"project": "companionbot", "task_type": "persona_chat",
                               "risk_flags": flags, "dry_run": True}, self.policy)
-        flagged, plain = map(json.loads, Path(self.tmp.name).read_text().splitlines())
+        flagged, plain = map(json.loads, Path(self.tmp.name).read_text(encoding="utf-8").splitlines())
         self.assertEqual((flagged["tier"], flagged["escalated"], flagged["escalation_trigger"]),
                          ("top", True, "policy"))
         self.assertEqual((plain["tier"], plain["escalated"], plain["escalation_trigger"]),
@@ -280,9 +280,8 @@ class TelemetryTests(unittest.TestCase):
         self.assertIsNone(gateway.top_tier_share())
 
     def test_top_tier_share_and_budget_alert(self):
-        for _ in range(9):
-            gateway.complete({"task_type": "architecture_decision", "dry_run": True}, self.policy)
-        gateway.complete({"task_type": "chat", "dry_run": True}, self.policy)
+        for tier in ["top"] * 9 + ["haiku"]:
+            gateway.write_telemetry({"record": "model_call", "tier": tier})
         share = gateway.top_tier_share()
         self.assertAlmostEqual(share, 0.9)
         decision = gateway.route({"task_type": "architecture_decision"}, self.policy)
