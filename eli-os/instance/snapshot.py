@@ -19,7 +19,7 @@ Usage:
                                 [--from MACHINE]   # another one's: the part of its name before the date
     python3 snapshot.py handoff --write FILE       # save a handoff in the core
     python3 snapshot.py handoff --read             # print newest handoff
-    python3 snapshot.py status                     # core + runtime inventory
+    python3 snapshot.py status                     # core + runtime inventory; exits 1 if a copy is damaged
 
 Paths (all overridable by env):
     ONEDRIVE_DIR   OneDrive root      (default: %OneDrive%)
@@ -32,6 +32,7 @@ Paths (all overridable by env):
 import calendar
 import contextlib
 import errno
+import glob
 import hashlib
 import json
 import os
@@ -49,6 +50,10 @@ from pathlib import Path
 # One per machine, those put aside, and the ones from before. No sync-conflict copies.
 BUNDLE_NAME = r"eli(-[^- ().]+)?\.bundle"
 LOCK_SECONDS = 60  # how long a snapshot waits for another one on this machine
+PART_KEPT_SECONDS = 24 * 60 * 60  # a half-written file this old was left by a run that was stopped
+CHECK = "eli-os-check-"  # what a folder in the runtime is called in which a copy is looked at
+CORE_FOLDERS = ("state", "telemetry", "repo", "handoffs")  # and "sums", made when something is saved
+LET_IT_SYNC = "Let the folder finish syncing and try again. If this stays, move that file out of the folder."
 KEEP_PER_HOST = 5  # newest snapshots kept per host per kind, beside each database's largest
 
 # `handoff --push` ran `git add -A` here and pushed every loose file. This repo is a public
@@ -85,7 +90,7 @@ def onedrive_root():
 def core_dir():
     c = Path(os.environ.get("ELI_CORE") or onedrive_root() / "DominionLabs" / "eli-instance")
     c.mkdir(mode=0o700, parents=True, exist_ok=True)  # for its owner only, like every file made here
-    for sub in ("state", "telemetry", "repo", "handoffs"):
+    for sub in CORE_FOLDERS:
         (c / sub).mkdir(mode=0o700, exist_ok=True)
     return c
 
@@ -135,7 +140,7 @@ def first_word(path):
 
 @contextlib.contextmanager
 def part_file(folder):
-    """A file to fill and then publish. Whatever goes wrong, it doesn't stay in the synced folder."""
+    """A file to fill and then publish. Only a run that is killed leaves it behind, for sweep()."""
     fd, tmp = tempfile.mkstemp(dir=folder, suffix=".part")
     os.close(fd)
     try:
@@ -146,10 +151,79 @@ def part_file(folder):
 
 
 def atomic_publish(tmp_path, dest):
-    """Move a fully-written temp file into the core in one rename."""
+    """Move a fully-written temp file into place in one rename."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     os.replace(tmp_path, dest)
     return dest
+
+
+def sum_file(core, name):
+    return core / "sums" / f"{name}.sha256"
+
+
+def publish_with_sum(core, tmp_path, dest):
+    """atomic_publish(), and the file's size and SHA-256 in sums/. A sync that stops halfway can leave a file
+    that looks whole. The sum goes first: one without its file harms nothing. It is no proof against
+    someone who can change the folder, because they can change the sum too."""
+    (core / "sums").mkdir(mode=0o700, exist_ok=True)
+    with part_file(core / "sums") as tmp:
+        Path(tmp).write_text(f"{file_hash(tmp_path)}  {os.path.getsize(tmp_path)}  {dest.name}\n", encoding="utf-8", errors="replace")
+        if dest.exists():  # a second save in one second: whichever is there when this stops has no wrong sum
+            sum_file(core, dest.name).unlink(missing_ok=True)
+            atomic_publish(tmp_path, dest)
+        atomic_publish(tmp, sum_file(core, dest.name))
+    return dest if not os.path.exists(tmp_path) else atomic_publish(tmp_path, dest)
+
+
+def read_sum(core, name):
+    """(SHA-256, size) as they were when this was saved, or None when that isn't known."""
+    try:
+        said = re.fullmatch(r"([0-9a-f]{64})  ([0-9]+)  .+\n", sum_file(core, name).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return None
+    return said and (said[1], int(said[2]))
+
+
+def damage(core, saved, copy=None):
+    """Why this file isn't what was saved, or None: also when that isn't known. `copy` is looked at instead."""
+    try:
+        size, made = os.path.getsize(copy or saved), read_sum(core, saved.name)
+        if made and size != made[1]:
+            return f"it has {size} bytes, and {made[1]} were saved"
+        if made and file_hash(copy or saved) != made[0]:
+            return "its content isn't what was saved"
+        if not made:
+            with open(copy or saved, "rb") as f:
+                f.read(1)
+    except OSError as e:
+        return f"it can't be read: {e.strerror}"
+    return None
+
+
+def not_checked(core, name):
+    return [] if read_sum(core, name) else [
+        f"{name} could not be compared with what was saved: its size and SHA-256 are not in the sums folder. That is "
+        "so for one from an older snapshot.py, and when the folder hasn't synced yet"]
+
+
+def sweep(core, runtime):
+    """Remove what runs that were killed left behind, and only what has a name that is made here."""
+    def old(p, name):
+        return (re.fullmatch(name, p.name) and not p.is_symlink()
+                and p.stat().st_mtime < time.time() - PART_KEPT_SECONDS)
+    for folder in (runtime, core, *(core / sub for sub in (*CORE_FOLDERS, "sums"))):
+        with contextlib.suppress(OSError):  # it isn't there, or can't be read
+            if folder.parent == core and folder.resolve() != core.resolve() / folder.name:
+                continue  # a link, or a junction on Windows, to somewhere else
+            for p in list(folder.iterdir()):
+                with contextlib.suppress(OSError):  # in use, or gone
+                    if p.is_file() and old(p, r"tmp\w{8}\.part(\.lock|-journal)?"):
+                        p.unlink()
+                    elif p.is_dir() and folder == runtime and old(p, rf"{CHECK}\w{{8}}"):
+                        for f in p.rglob("*"):
+                            if f.is_file() and not f.is_symlink():
+                                f.chmod(0o600)  # git's files are read-only, and Windows removes no such file
+                        shutil.rmtree(p)
 
 
 def date_problem(path):
@@ -198,10 +272,14 @@ def prune(directory, names, keep=KEEP_PER_HOST, and_largest=False):
         kind = name.rsplit("-", 1)[0]  # all but the stamp; "x-box" on host "box" must not pass for "x"
         mine = sorted(p for p in directory.iterdir() if p.name.rsplit("-", 1)[0] == kind and p.is_file()
                       and p.name <= name and not date_problem(p))
-        largest = max(mine, key=lambda p: (p.stat().st_size, p.name)) if and_largest else None
+        largest = []
+        if and_largest and mine[:-keep]:  # and the largest whole one, if that is another
+            by_size = sorted(mine, key=lambda p: (p.stat().st_size, p.name), reverse=True)
+            largest = [by_size[0], *(p for p in by_size if not damage(directory.parent, p))][:2]
         for old in mine[:-keep]:
-            if old != largest:
+            if old not in largest:
                 old.unlink()
+                sum_file(directory.parent, old.name).unlink(missing_ok=True)
 
 
 def backups(core):
@@ -278,9 +356,10 @@ def _emptied(new_copy, core, db):
     if not older or _file_has_rows(new_copy):
         return False
     try:  # on a copy, because SQLite may leave files beside what it opens
-        with tempfile.TemporaryDirectory(prefix="check-", dir=db.parent) as tmp:
+        with tempfile.TemporaryDirectory(prefix=CHECK, dir=db.parent) as tmp:
             copies = [shutil.copyfile(p, Path(tmp) / p.name) for p in older]
-            return any(not _is_sound_db(copy) or _file_has_rows(copy) for copy in copies)
+            return any(damage(core, copy) or not _is_sound_db(copy) or _file_has_rows(copy)
+                       for copy in copies)
     except (OSError, sqlite3.Error):
         return True
 
@@ -311,9 +390,9 @@ def snapshot_dbs(core, runtime, memory_db):
                     continue
             finally:
                 con.close()
-            saved[db] = atomic_publish(
-                tmp, core / "state" / f"state-{db.stem}-{machine(runtime)}-{stamp()}.db").name
-        except sqlite3.Error as e:
+            saved[db] = publish_with_sum(
+                core, tmp, core / "state" / f"state-{db.stem}-{machine(runtime)}-{stamp()}.db").name
+        except (sqlite3.Error, OSError) as e:
             skipped[db] = f"could not be backed up: {e}"
         finally:
             if os.path.exists(tmp):
@@ -327,7 +406,7 @@ def snapshot_telemetry(core, runtime):
         tag = f"telemetry-{jl.stem}-{machine(runtime)}-"
         with part_file(core / "telemetry") as tmp:
             shutil.copyfile(jl, tmp)  # append-only source: a plain copy is prefix-consistent
-            dest = atomic_publish(tmp, core / "telemetry" / f"{tag}{stamp()}.jsonl")
+            dest = publish_with_sum(core, tmp, core / "telemetry" / f"{tag}{stamp()}.jsonl")
         out.append(dest.name)
     return out
 
@@ -383,7 +462,7 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
         return {ln.split()[0] for ln in git("bundle", "list-heads", str(file)).stdout.splitlines()}
 
     def whole(file):  # the list of heads says nothing of the rest, and only a clone reads all of it
-        with tempfile.TemporaryDirectory(dir=runtime) as tmp:
+        with tempfile.TemporaryDirectory(prefix=CHECK, dir=runtime) as tmp:
             return not git("clone", "-q", "--bare", str(file), str(Path(tmp) / "r")).returncode
 
     r = git("rev-parse", "--is-shallow-repository", "HEAD^{commit}")
@@ -403,7 +482,9 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
             raise RepoNotSaved(f"git made no bundle of {repo}: {r.stderr.strip()}")
         if not whole(tmp):
             raise RepoNotSaved(f"{repo} is damaged: git can't read back the bundle that it made. Run `git fsck` in it")
-        Path(new_mark).write_text(f"{file_hash(tmp)}  {bundle.name}\n", encoding="utf-8")
+        mark, line = runtime / f"{bundle.name}.sha256", "{}  " + bundle.name + "\n"
+        new = line.format(file_hash(tmp))
+        Path(new_mark).write_text(new, encoding="utf-8")
         if bundle.exists():
             old = heads(bundle)  # none if it can't be read
             found = git("cat-file", "--batch-check", text="".join(f"{c}^{{commit}}\n" for c in old)).stdout
@@ -418,8 +499,14 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
                 atomic_publish(bundle, kept)
                 print(f"warn: {bundle.name} holds commits that {repo} doesn't have, or can't be read, so it "
                       f"was kept as {kept.name}", file=sys.stderr)
+        # both fingerprints first, so that one of them fits whenever this is stopped. One that didn't fit isn't kept
+        now = file_hash(bundle) if bundle.exists() else None
+        old = line.format(now) if now in (fingerprints(mark) or []) else ""
+        with part_file(runtime) as both:
+            Path(both).write_text(new + old, encoding="utf-8")
+            atomic_publish(both, mark)
         atomic_publish(tmp, bundle)
-        atomic_publish(new_mark, runtime / f"{bundle.name}.sha256")
+        atomic_publish(new_mark, mark)
     return bundle.name
 
 
@@ -432,6 +519,15 @@ def bundles(core, runtime):
         p.name == mine, p.name.startswith(same_host), p.stat().st_mtime, p.name))
 
 
+def fingerprints(mark):
+    """The first word of each line, in lower case, or None if the file can't be read. There are two while a new
+    bundle takes the place of an old one."""
+    try:
+        return [(ln.split() or [""])[0].lower() for ln in mark.read_text(encoding="utf-8-sig").strip().split("\n")]
+    except (OSError, UnicodeError):
+        return None
+
+
 def check_bundle(core, runtime):
     """Does the first bundle fit its fingerprint? bootstrap.ps1 asks the same before it uses one."""
     bundle = next(iter(bundles(core, runtime)), None)
@@ -439,10 +535,10 @@ def check_bundle(core, runtime):
         return "there is none"
     mark = runtime / f"{bundle.name}.sha256"
     try:
-        made, digest = first_word(mark), file_hash(bundle)
+        made, digest = fingerprints(mark), file_hash(bundle)
     except OSError as e:  # the databases can still be restored
         return f"not checked: {e}"
-    if made == digest:
+    if digest in (made or []):
         said = f"checked: it fits the fingerprint at {mark}"
     elif made is None:
         said = (f"not checked: there is no fingerprint that can be read at {mark}. Compare the SHA-256 with "
@@ -463,15 +559,20 @@ def restore_state(core, runtime, force=False, source=None):
     What only the log holds goes into the live database before that, so that being killed
     halfway leaves it whole.
 
-    A snapshot without a date that can be trusted is refused, and the next one is taken. It is a
-    failure when that leaves a database with nothing to restore.
+    A snapshot without a date that can be trusted, or that is damaged, is left out, and the next
+    one is taken. It is a failure when that leaves a database with nothing to restore. So is a log or a
+    manifest that is damaged: none is restored here, but the rest may not have synced either.
     """
     refused, groups = date_problems(core), backups(core)
     result = {"restored": [], "kept_live": [], "saved_aside": [], "failed": [],
-              "refused": list(refused.values()), "notes": [], "bundle": check_bundle(core, runtime)}
+              "refused": list(refused.values()), "damaged": [], "notes": [], "bundle": check_bundle(core, runtime)}
     there = {*groups, *(p.stem for p in runtime.glob("*.db") if not force)}
     result["failed"] += [f"{name}: refused, and its database has no other backup" for name in refused
                          if database_of(name) not in there]
+    result["failed"] += unused_damage(core, source or machine(runtime))
+    sums = {"-".join(p.name.split("-")[1:-2]) for p in (core / "sums").glob("state-*.db.sha256")}
+    for db_stem in sorted(sums - {*groups, *(p.stem for p in runtime.glob("*.db"))}):
+        result["notes"] += not_here(core, db_stem)
     for db_stem, snaps in sorted(groups.items()):
         live = runtime / f"{db_stem}.db"
         if live.exists() and not force:
@@ -481,13 +582,20 @@ def restore_state(core, runtime, force=False, source=None):
         if source and not own:
             result["failed"].append(f"{live.name}: no backup of it is from {source}")
             continue
-        newest = (own or snaps)[-1]
         fd, tmp = tempfile.mkstemp(dir=runtime, suffix=".part")
         os.close(fd)
         try:
-            shutil.copyfile(newest, tmp)
-            if not _is_sound_db(tmp):
-                result["failed"].append(f"{newest.name}: the snapshot is damaged")
+            damaged = []
+            for newest in reversed(own or snaps):
+                why = copy_problem(core, newest, tmp)
+                if not why:
+                    break
+                damaged.append(f"{newest.name}: the snapshot is damaged: {why}. {LET_IT_SYNC}")
+            else:
+                result["failed"] += damaged
+                if own and len(own) < len(snaps):
+                    result["failed"].append(f"{live.name}: other machines have copies of it. `restore --from` and the "
+                                            f"part of a name before its date takes one: {snaps[-1].name}")
                 continue
             beside = [Path(f"{live}{x}") for x in ("-wal", "-shm", "-journal")]
             logs = [f for f in beside if f.exists()]
@@ -509,6 +617,9 @@ def restore_state(core, runtime, force=False, source=None):
                         shutil.copy2(aside / f.name, f)
                 raise
             result["restored"].append(f"{newest.name} -> {live.name}")
+            result["damaged"] += [f"{d} An older copy was taken instead: {newest.name}" for d in damaged]
+            result["notes"] += not_here(core, db_stem, newest, machine_of(newest) if own else None)
+            result["notes"] += not_checked(core, newest.name)
             result["notes"] += notes_on(newest, snaps, bool(own))
         except OSError as e:  # on Windows, a file another program has open
             result["failed"].append(f"{live.name}: {e.strerror}; close what is using it, or "
@@ -517,6 +628,59 @@ def restore_state(core, runtime, force=False, source=None):
             if os.path.exists(tmp):
                 os.unlink(tmp)
     return result
+
+
+def copy_problem(core, snap, tmp):
+    """Copy a database's snapshot to `tmp`, and say why it can't be used, or None."""
+    try:
+        shutil.copyfile(snap, tmp)
+    except OSError as e:
+        if e.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG):  # that is no fault of the snapshot
+            raise
+        return f"it can't be read: {e.strerror}"
+    return damage(core, snap, tmp) or (None if _is_sound_db(tmp) else "it is no whole database")
+
+
+def not_here(core, db_stem, taken=None, name=None):
+    """The copies of a database that were saved and aren't in the folder: those newer than the one that was
+    taken, and of the machine `name` only, if there is one."""
+    missing = []
+    for p in (core / "sums").glob("state-*.db.sha256"):
+        copy = Path(p.stem)  # state-<stem>-<host>-<ts>.db
+        parts = copy.stem.split("-")
+        if (len(parts) >= 4 and "-".join(parts[1:-2]) == db_stem and name in (None, parts[-2])
+                and not date_problem(copy) and not (taken and parts[-1] <= taken.stem.rsplit("-", 1)[-1])
+                and not (core / "state" / copy).exists()):
+            missing.append(copy.name)
+    return [f"{name} was saved {'later than the copy that was taken, ' if taken else ''}and isn't here. Let the folder "
+            "finish syncing and try again. If it was moved out on purpose, remove its file in sums too"
+            for name in sorted(missing)]
+
+
+def unused_damage(core, name):
+    """What `restore` doesn't use, and is damaged: the newest copy of each log, and the manifest."""
+    said, logs = [], {}
+    for p in sorted((core / "telemetry").glob("telemetry-*-*-*.jsonl"), key=lambda p: p.stem.rsplit("-", 1)[-1]):
+        if not date_problem(p):
+            logs.setdefault(p.name.split("-", 1)[1].rsplit("-", 2)[0], []).append(p)
+    for copies in logs.values():
+        copies = [p for p in copies if machine_of(p) == name] or copies
+        if why := damage(core, copies[-1]):
+            good = next((p.name for p in reversed(copies) if not damage(core, p)), "none")
+            said.append(f"{copies[-1].name}: this copy of a log is damaged: {why}. {LET_IT_SYNC} "
+                        f"The newest good one: {good}")
+    return said + manifest_problem(core)
+
+
+def manifest_problem(core):
+    try:
+        json.loads((core / "instance.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        pass  # there is none before the first complete snapshot
+    except (OSError, ValueError) as e:
+        return [f"instance.json: it is damaged: {e}. Nothing is restored from it, and the next complete snapshot "
+                "writes a new one. Other files may not have synced either"]
+    return []
 
 
 def notes_on(taken, snaps, own):
@@ -558,8 +722,15 @@ def _has_db_header(path):
         return f.read(16) == b"SQLite format 3\0"
 
 
+def _is_cut(path):
+    """SQLite reads the missing end of the last page as zeros, and finds nothing wrong. A missing page it sees."""
+    with open(path, "rb") as f:
+        page = int.from_bytes(f.read(18)[16:], "big")
+    return not page or os.path.getsize(path) % (65536 if page == 1 else page) > 0
+
+
 def _is_sound_db(path):
-    if not _has_db_header(path):  # SQLite itself calls an empty file "ok"
+    if not _has_db_header(path) or _is_cut(path):  # SQLite itself calls an empty file "ok"
         return False
     con = sqlite3.connect(path)
     try:
@@ -593,7 +764,7 @@ def handoff_write(core, src):
             except FileExistsError:
                 time.sleep(0.1)  # a second one in the same second waits for the next
         try:
-            return atomic_publish(tmp, dest)
+            return publish_with_sum(core, tmp, dest)
         except OSError:
             dest.unlink()  # it is still empty
             raise
@@ -606,6 +777,8 @@ def handoff_read(core):
             continue
         date = re.match("next_session_handoff_([0-9]{4})_([0-9]{2})_([0-9]{2})(?:_([0-9]{6})Z)?", p.name)
         if date and not _date_problem(f"{date[1]}{date[2]}{date[3]}T{date[4] or '000000'}Z"):
+            if why := damage(core, p):  # shown all the same: someone may have edited it
+                print(f"warn: {p.name} may not be whole: {why}", file=sys.stderr)
             return p
         print(f"warn: {p.name} was skipped, and left where it is: that is no real date, or more than a day "
               "ahead of this machine's clock. If the clock is right and the note is good, put the right "
@@ -616,6 +789,12 @@ def handoff_read(core):
 def status(core, runtime):
     def listing(d, pat):
         return sorted(p.name for p in d.glob(pat))
+    def problem(p):
+        if p.suffix != ".db" or read_sum(core, p.name):
+            return damage(core, p)
+        with part_file(runtime) as tmp:
+            return copy_problem(core, p, tmp)
+    saved = [*sorted((core / "state").glob("state-*.db")), *sorted((core / "telemetry").glob("telemetry-*.jsonl"))]
     return {
         "core": str(core),
         "runtime": str(runtime),
@@ -624,10 +803,16 @@ def status(core, runtime):
         "repo_bundle": listing(core / "repo", "*.bundle"),
         "handoffs": listing(core / "handoffs", "*.md"),
         "runtime_dbs": listing(runtime, "*.db"),
+        "damaged": [*(f"{p.name}: {why}. {LET_IT_SYNC}" for p in saved if (why := problem(p))),
+                    *manifest_problem(core)],
+        "not_checked": [p.name for p in saved if not read_sum(core, p.name)],
     }
 
 
 def main(argv):
+    for stream in sys.stdout, sys.stderr:  # a pipe on Windows can't take every letter, and none is worth a crash
+        with contextlib.suppress(AttributeError):
+            stream.reconfigure(errors="replace")
     try:
         return run(argv)
     except OSError as e:
@@ -663,6 +848,7 @@ def save(core, runtime, argv, no_lock):
         write_manifest(core, {"last_snapshot": {"dbs": dbs, "telemetry": tel, "bundle": bundle}})
         prune(core / "state", dbs, and_largest=True)
         prune(core / "telemetry", tel)
+    sweep(core, runtime)
     print(json.dumps({"dbs": dbs, "telemetry": tel, "bundle": bundle, "missing": missing}, indent=2))
     for why in date_problems(core).values():
         print(f"warn: {why}", file=sys.stderr)
@@ -687,15 +873,19 @@ def run(argv):
         source = argv[argv.index("--from") + 1] if "--from" in argv else None
         result = restore_state(core, runtime, force="--force" in argv[2:], source=source)
         print(json.dumps(result, indent=2))
-        for why in result["refused"] + result["notes"]:
+        for why in result["refused"] + result["damaged"] + result["notes"]:
             print(f"warn: {why}", file=sys.stderr)
         return 1 if result["failed"] else 0
     elif cmd == "handoff" and "--write" in argv:
         print(handoff_write(core, argv[argv.index("--write") + 1]))
     elif cmd == "handoff" and "--read" in argv:
-        print(handoff_read(core).read_text(encoding="utf-8"))
+        print(handoff_read(core).read_text(encoding="utf-8", errors="replace"))
     elif cmd == "status":
-        print(json.dumps(status(core, runtime), indent=2))
+        found = status(core, runtime)
+        print(json.dumps(found, indent=2))
+        for why in found["damaged"]:
+            print(f"warn: {why}", file=sys.stderr)
+        return 1 if found["damaged"] else 0
     else:
         print(__doc__)
         return 1

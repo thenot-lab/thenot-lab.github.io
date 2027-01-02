@@ -170,7 +170,7 @@ class CoreContentsTests(unittest.TestCase):
         self.run_tool("snapshot")
         made = [p for p in self.core.rglob("*") if p.is_file()] + [self.mark]
         self.assertEqual({p.parent.name for p in made},
-                         {"state", "telemetry", "repo", "handoffs", "core", "runtime"})
+                         {"state", "telemetry", "repo", "handoffs", "sums", "core", "runtime"})
         for f in made:
             self.assertEqual(oct(f.stat().st_mode & 0o777), "0o600", f)
         self.assertEqual(oct(self.live.stat().st_mode & 0o777), "0o644")  # one that was there keeps its mode
@@ -443,7 +443,7 @@ class CoreContentsTests(unittest.TestCase):
     def test_the_readme_has_the_names_of_the_files_that_are_made(self):
         text = (ELI_OS / "instance" / "README.md").read_text(encoding="utf-8")
         told = re.findall(r"^├── (\w+)\\ +(\S+) ", text, re.M)
-        self.assertEqual([t[0] for t in told], ["state", "telemetry", "repo", "handoffs"])
+        self.assertEqual([t[0] for t in told], ["state", "telemetry", "repo", "handoffs", "sums"])
         self.make_repo()
         self.database(self.live, "x")
         (self.runtime / "telemetry.jsonl").write_text("{}\n")
@@ -451,10 +451,12 @@ class CoreContentsTests(unittest.TestCase):
         self.run_tool("handoff", "--write", str(self.root / "note.md"))
         self.run_tool("snapshot")
         for folder, name in told:
-            made, = self.names(folder)
+            made = self.names(folder)
+            self.assertEqual(len(made), 3 if folder == "sums" else 1)
             parts = {"<ts>": "[0-9]{8}T[0-9]{6}Z", "<date>": "[0-9_]{10}", "<time>": "[0-9]{6}Z", "<host>": f"(box|{ME})",
-                     "<database>": "eli_memory", "<log>": "telemetry"}
-            self.assertRegex(made, f"^{re.sub('<.+?>', lambda m: parts[m[0]], re.escape(name))}$")
+                     "<database>": "eli_memory", "<log>": "telemetry", "<file>": ".+"}
+            for n in made:
+                self.assertRegex(n, f"^{re.sub('<.+?>', lambda m: parts[m[0]], re.escape(name))}$")
         self.assertIn("`eli-<host>.bundle.sha256`", text)
         self.assertTrue(self.mark.exists())
 

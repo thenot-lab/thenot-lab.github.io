@@ -59,10 +59,10 @@ foreach ($File in $Found) {
         continue
     }
     $Made = $null
-    try { $Made = ("$(Get-Content -LiteralPath $Mark -TotalCount 1)".Trim() -split "\s+")[0] } catch { }
+    try { $Made = @("$(Get-Content -LiteralPath $Mark -Raw)".Trim() -split "\n" | ForEach-Object { ($_.Trim() -split "\s+")[0] }) } catch { }
     if (($null -eq $Made) -or ($Made -match "[^ -~]")) {
         Write-Warning "$($File.Name) not checked: there is no fingerprint that can be read at $Mark. Its SHA-256 is $Hash. Compare it with the one in $MarkName on the machine that made it."
-    } elseif ($Made -eq $Hash) {
+    } elseif ($Made -contains $Hash) {
         Write-Host "bundle:  $($File.Name) checked, it fits the fingerprint at $Mark"
     } else {
         Write-Warning "$($File.Name) CHANGED: it doesn't fit the fingerprint at $Mark, so it is not used. Its SHA-256 is $Hash. If that is the one in $MarkName on the machine that made it, copy that file to $Mark and run this again."
