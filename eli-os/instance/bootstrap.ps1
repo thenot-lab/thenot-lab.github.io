@@ -68,7 +68,7 @@ foreach ($File in $Found) {
         Write-Warning "$($File.Name) CHANGED: it doesn't fit the fingerprint at $Mark, so it is not used. Its SHA-256 is $Hash. If that is the one in $MarkName on the machine that made it, copy that file to $Mark and run this again."
         continue
     }
-    $Heads = @(git bundle list-heads $Bundle)
+    $Heads = @(git -C $Runtime bundle list-heads $Bundle)
     if (-not $Heads) {  # git would make an empty repo of one that is cut short early, and call that a success
         Write-Warning "$($File.Name) is damaged: git finds no branch in it. The next one is tried, and GitHub last."
         continue

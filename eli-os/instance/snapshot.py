@@ -167,12 +167,16 @@ def publish_with_sum(core, tmp_path, dest):
     someone who can change the folder, because they can change the sum too."""
     (core / "sums").mkdir(mode=0o700, exist_ok=True)
     with part_file(core / "sums") as tmp:
-        Path(tmp).write_text(f"{file_hash(tmp_path)}  {os.path.getsize(tmp_path)}  {dest.name}\n", encoding="utf-8", errors="replace")
+        Path(tmp).write_text(sum_line(tmp_path, dest.name), encoding="utf-8", errors="replace")
         if dest.exists():  # a second save in one second: whichever is there when this stops has no wrong sum
             sum_file(core, dest.name).unlink(missing_ok=True)
             atomic_publish(tmp_path, dest)
         atomic_publish(tmp, sum_file(core, dest.name))
     return dest if not os.path.exists(tmp_path) else atomic_publish(tmp_path, dest)
+
+
+def sum_line(file, name):
+    return f"{file_hash(file)}  {os.path.getsize(file)}  {name}\n"
 
 
 def read_sum(core, name):
@@ -496,9 +500,17 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
                 kept = bundle.with_name(f"eli-{me}_{stamp()}.bundle")
                 if kept.exists():
                     raise RepoNotSaved(f"there is a {kept.name} already. Run this again")
+                # Its sum goes first. One that fits the fingerprint here gets a new one, because an older
+                # snapshot.py leaves the wrong sum. Else what there is goes along, as it may show damage.
+                (core / "sums").mkdir(mode=0o700, exist_ok=True)
+                with part_file(core / "sums") as its_sum:
+                    if file_hash(bundle) in (fingerprints(mark) or []):
+                        Path(its_sum).write_text(sum_line(bundle, kept.name), encoding="utf-8")
+                        atomic_publish(its_sum, sum_file(core, kept.name))
+                    elif sum_file(core, bundle.name).exists():
+                        shutil.copyfile(sum_file(core, bundle.name), its_sum)
+                        atomic_publish(its_sum, sum_file(core, kept.name))
                 atomic_publish(bundle, kept)
-                with contextlib.suppress(FileNotFoundError):  # it had no sum, or a run stopped here before
-                    os.replace(sum_file(core, bundle.name), sum_file(core, kept.name))
                 print(f"warn: {bundle.name} holds commits that {repo} doesn't have, or can't be read, so it "
                       f"was kept as {kept.name}", file=sys.stderr)
         # both fingerprints first, so that one of them fits whenever this is stopped. One that didn't fit isn't kept
@@ -578,12 +590,7 @@ def check_bundle(core, runtime):
     except OSError as e:  # the databases can still be restored, here and below
         return f"not checked: {e}", f"the bundles can't be listed: {e}"
     if not found:
-        try:
-            named = json.loads((core / "instance.json").read_text(encoding="utf-8-sig"))["last_snapshot"]["bundle"]
-        except (OSError, ValueError, KeyError, TypeError):
-            named = None
-        return "there is none", named and (f"{named}: the last complete snapshot made this bundle, and it isn't here. "
-                                           "It may not have synced yet")
+        return "there is none", missing_bundle(core)
     bundle = found[0]
     mark = runtime / f"{bundle.name}.sha256"
     made = fingerprints(mark)
@@ -606,6 +613,17 @@ def check_bundle(core, runtime):
                       f"SHA-256 is the one in {mark.name} on the machine that made the bundle. That machine may "
                       "have saved since this fingerprint was copied from it")
     return f"{bundle.name}, SHA-256 {digest}: {said}", why and f"{bundle.name}: {why}"
+
+
+def missing_bundle(core):
+    """The bundle of the last complete snapshot, of whichever machine, if it isn't in the folder."""
+    try:
+        named = json.loads((core / "instance.json").read_text(encoding="utf-8-sig"))["last_snapshot"]["bundle"]
+        if (core / "repo" / named).exists():
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return f"{named}: the last complete snapshot made this bundle, and it isn't here. It may not have synced yet"
 
 
 def fits(bundle, runtime):
@@ -638,6 +656,8 @@ def restore_state(core, runtime, force=False, source=None):
     result["failed"] += [f"{name}: refused, and its database has no other backup" for name in refused
                          if database_of(name) not in there]
     result["failed"] += unused_damage(core, source or machine(runtime)) + ([bad_bundle] if bad_bundle else [])
+    if (gone := missing_bundle(core)) and gone != bad_bundle:
+        result["notes"].append(gone)
     sums = {"-".join(p.name.split("-")[1:-2]) for p in (core / "sums").glob("state-*.db.sha256")}
     for db_stem in sorted(sums - {*groups, *(p.stem for p in runtime.glob("*.db"))}):
         result["notes"] += not_here(core, db_stem)

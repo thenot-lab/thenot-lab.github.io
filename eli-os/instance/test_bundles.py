@@ -51,8 +51,8 @@ class Setup:
             SimpleNamespace(Name=p.name, BaseName=p.stem, FullName=str(p)) for p in s.bundles()]),
         "try { $Hash =": lambda s: s.v.update(Hash=s.hash(s.v["Bundle"])),
         "try { $Made =": lambda s: s.v.update(Made=snapshot.fingerprints(Path(s.v["Mark"]))),
-        "$Heads = @(git bundle": lambda s: s.git("git bundle list-heads $Bundle", into="Heads"),
-        "$Heads = @(git -C": lambda s: s.git("git -C $RepoDir bundle unbundle $Bundle", into="Heads"),
+        "$Heads = @(git -C $Runtime": lambda s: s.git("git -C $Runtime bundle list-heads $Bundle", into="Heads"),
+        "$Heads = @(git -C $RepoDir": lambda s: s.git("git -C $RepoDir bundle unbundle $Bundle", into="Heads"),
         "$Rest =": lambda s: s.v.update(Rest=", ".join(f.Name for f in s.v["Found"] if f.Name != s.v["Used"])),
     }
 
@@ -459,7 +459,7 @@ class BundleTests(unittest.TestCase):
         self.assertIn("eli-a.bundle not checked", self.setup_script("a"))
         out, err = self.tool("a", "restore")
         self.assertEqual(len(out["restored"]), 1)
-        self.assertRegex(err, "^warn: .+ could not be compared with what was saved: .+\nwarn: this machine had no backup of its own. "
+        self.assertRegex(err, "^warn: .+ made this bundle, and it isn't here. .+\nwarn: .+ could not be compared with what was saved: .+\nwarn: this machine had no backup of its own. "
                               "Taken: state-eli_memory-a-.+, from a\n$")
         self.backup("a")
         self.assertEqual(len(self.names()), 2)  # the old one is left alone

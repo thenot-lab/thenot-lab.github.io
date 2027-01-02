@@ -427,6 +427,10 @@ class CutFiles(unittest.TestCase):
         (self.core / "repo" / "eli-older.bundle").write_bytes(good)
         os.utime(self.core / "repo" / "eli-older.bundle", (1, 1))
         self.assertIn("The next good one: eli-older.bundle", self.tool("b", "restore")[1])
+        (self.core / "repo" / "eli-older.bundle").write_bytes(good[:-1])
+        self.assertIn("The next good one: none", self.tool("b", "restore")[1])
+        (self.core / "repo" / "eli-older.bundle").write_bytes(good)
+        os.utime(self.core / "repo" / "eli-older.bundle", (1, 1))
         mark = self.runtime("b") / "eli-older.bundle.sha256"  # one that the setup script would refuse is no good one
         mark.write_text("0" * 64)
         self.assertIn("The next good one: none", self.tool("b", "restore")[1])
@@ -454,8 +458,28 @@ class CutFiles(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True, env=self.env)
         subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", "other"], check=True, env=self.env)
         self.snapshot("a", 2)
-        found = json.loads(self.tool("a", "status")[1])
-        self.assertEqual((len(found["repo_bundle"]), found["damaged"], found["not_checked"]), (2, [], []), name)
+        def status():
+            found = json.loads(self.tool("a", "status")[1])
+            return len(found["repo_bundle"]), len(found["damaged"]), found["not_checked"]
+        self.assertEqual(status(), (2, 0, []), name)
+        mine = self.core / "sums" / f"{name}.sha256"
+        for day, before, said in ((3, lambda: mine.write_text("0" * 64 + "  1  x\n"), 0),  # as an older snapshot.py leaves it
+                                  (4, lambda: (self.runtime("a") / f"{name}.sha256").unlink(), 0),
+                                  (5, mine.unlink, 0)):  # none at all, and it fits the fingerprint
+            subprocess.run(["git", "init", "-q", "-b", "main", str(self.root / f"r{day}")], check=True, env=self.env)
+            self.repo = self.root / f"r{day}"
+            subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", str(day)], check=True, env=self.env)
+            before()
+            self.snapshot("a", day)
+            self.assertEqual(status(), (day, said, []), day)
+        kept = sorted(p for p in (self.core / "repo").iterdir() if p.name != name)[0]
+        kept.write_bytes(kept.read_bytes()[:-1])  # not the first, and still named by status
+        os.utime(kept, (1, 1))
+        self.assertEqual(status()[1], 1)
+        (self.core / "repo" / name).unlink()
+        code, out, _ = self.tool("new", "restore")
+        self.assertEqual(code, 0)  # another one is there to set up from
+        self.assertIn(f"{name}: the last complete snapshot made this bundle, and it isn't here", " ".join(json.loads(out)["notes"]))
 
     def test_every_kind_of_whole_bundle_passes(self):
         def git(*args):

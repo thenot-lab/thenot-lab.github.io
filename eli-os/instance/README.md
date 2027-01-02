@@ -97,6 +97,8 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>_<time>_<host>
     `snapshot.py` has none there, but it ends in a checksum of its own, which covers all of it but
     the list of branches. An older `snapshot.py` that saves over a newer one's bundle leaves the
     wrong sum beside it, so update every copy of it on a machine.
+    While a new bundle syncs, another machine can see it beside the old sum and call it damaged for
+    that while.
   - While a new bundle takes the place of the old one the file holds both fingerprints, so that
     one of them fits whenever it is stopped.
   - *changed*: the bundle isn't used, and the next one is tried. `restore` exits 1. If the machine
