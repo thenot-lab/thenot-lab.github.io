@@ -370,6 +370,8 @@ def call_model(decision, request, api_key=None, max_retries=2):
             raise error from cause
         unknown = decision["unknown_tokens"]
         time.sleep(wait)
+        if time.monotonic() > ends:  # the machine slept, or was too busy to wake us in time
+            raise error from cause
 
 
 def _retry_after(header, attempt):

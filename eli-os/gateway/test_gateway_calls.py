@@ -264,6 +264,15 @@ class RetryTests(CallsTestCase):
                     _, response = self.complete()
                 self.assertEqual((len(self.api.seen), response), (tries, {"error": "the model API answered HTTP 429"}))
 
+    def test_a_wait_that_runs_over_the_time_is_the_last(self):
+        self.api.replies = [(429, {"Retry-After": "5"}, {})]
+        now = [0]
+        clock = mock.Mock(monotonic=lambda: now[0], sleep=lambda _: now.__setitem__(0, 999))  # the machine slept
+        with mock.patch.object(gateway, "time", clock):
+            decision, response = self.complete()
+        self.assertEqual((len(self.api.seen), decision["tries"]), (1, 1))
+        self.assertEqual(response, {"error": "the model API answered HTTP 429"})
+
 
 class CostUnknownTests(CallsTestCase):
     """A call that was sent and came back without whole token counts may have been charged."""

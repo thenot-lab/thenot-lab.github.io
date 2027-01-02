@@ -167,6 +167,12 @@ class SecretsStayInTheFileTests(ProjectTestCase):
                 self.assertEqual(finding["evidence"], "app.py:1: " + shown)
                 self.assertNotIn("hunter", json.dumps(finding))
 
+    def test_a_password_that_looks_like_a_call_is_not_shown(self):
+        self.put("app.py", "PASSWORD = 'subprocess.huntersecret(x, shell=True)'\n")
+        findings, _ = guardian.scan(self.dir)
+        self.assertEqual(sorted(f["evidence"] for f in findings),
+                         ["app.py:1: PASSWORD = ***", "app.py:1: subprocess.*(... shell=True)"])
+
     def test_no_rule_copies_the_line_it_matched(self):
         for line in ("eval(x, 'FAKE-hunter2')", "subprocess.run('db -pFAKE-hunter2', shell=True)",
                      "pickle.loads(get('FAKE-hunter2'))", "hashlib.md5(b'FAKE-hunter2')",
