@@ -459,7 +459,7 @@ class BundleTests(unittest.TestCase):
         self.assertIn("eli-a.bundle not checked", self.setup_script("a"))
         out, err = self.tool("a", "restore")
         self.assertEqual(len(out["restored"]), 1)
-        self.assertRegex(err, "^warn: .+ made this bundle, and it isn't here. .+\nwarn: .+ could not be compared with what was saved: .+\nwarn: this machine had no backup of its own. "
+        self.assertRegex(err, "^warn: eli-a.bundle could not be compared with what was saved: .+\nwarn: .+ made this bundle, and it isn't here. .+\nwarn: .+ could not be compared with what was saved: .+\nwarn: this machine had no backup of its own. "
                               "Taken: state-eli_memory-a-.+, from a\n$")
         self.backup("a")
         self.assertEqual(len(self.names()), 2)  # the old one is left alone

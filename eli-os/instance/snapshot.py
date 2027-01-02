@@ -615,6 +615,15 @@ def check_bundle(core, runtime):
     return f"{bundle.name}, SHA-256 {digest}: {said}", why and f"{bundle.name}: {why}"
 
 
+def unchecked_bundle(core, runtime):
+    """That the first bundle has nothing here to be compared with: no fingerprint that it fits, and no sum."""
+    try:
+        first = next(iter(bundles(core, runtime)), None)
+        return [] if first is None or fingerprints(runtime / f"{first.name}.sha256") else not_checked(core, first.name)
+    except OSError:
+        return []  # check_bundle says so
+
+
 def missing_bundle(core):
     """The bundle of the last complete snapshot, of whichever machine, if it isn't in the folder."""
     try:
@@ -655,7 +664,9 @@ def restore_state(core, runtime, force=False, source=None):
     there = {*groups, *(p.stem for p in runtime.glob("*.db") if not force)}
     result["failed"] += [f"{name}: refused, and its database has no other backup" for name in refused
                          if database_of(name) not in there]
-    result["failed"] += unused_damage(core, source or machine(runtime)) + ([bad_bundle] if bad_bundle else [])
+    damaged, unchecked = unused_damage(core, source or machine(runtime))
+    result["failed"] += damaged + ([bad_bundle] if bad_bundle else [])
+    result["notes"] += unchecked + ([] if bad_bundle else unchecked_bundle(core, runtime))
     if (gone := missing_bundle(core)) and gone != bad_bundle:
         result["notes"].append(gone)
     sums = {"-".join(p.name.split("-")[1:-2]) for p in (core / "sums").glob("state-*.db.sha256")}
@@ -746,8 +757,9 @@ def not_here(core, db_stem, taken=None, name=None):
 
 
 def unused_damage(core, name):
-    """What `restore` doesn't use, and is damaged: the newest copy of each log, and the manifest."""
-    said, logs = [], {}
+    """What `restore` doesn't use, and is damaged: the newest copy of each log, and the manifest. Then the
+    copies of a log that there is nothing to compare with."""
+    said, unchecked, logs = [], [], {}
     for p in sorted((core / "telemetry").glob("telemetry-*-*-*.jsonl"), key=lambda p: p.stem.rsplit("-", 1)[-1]):
         if not date_problem(p):
             logs.setdefault(p.name.split("-", 1)[1].rsplit("-", 2)[0], []).append(p)
@@ -757,7 +769,9 @@ def unused_damage(core, name):
             good = next((p.name for p in reversed(copies) if not damage(core, p)), "none")
             said.append(f"{copies[-1].name}: this copy of a log is damaged: {why}. {LET_IT_SYNC} "
                         f"The newest good one: {good}")
-    return said + manifest_problem(core)
+        else:
+            unchecked += not_checked(core, copies[-1].name)
+    return said + manifest_problem(core), unchecked
 
 
 def manifest_problem(core):
