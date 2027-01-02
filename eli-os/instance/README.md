@@ -32,7 +32,8 @@ The design splits the instance into two halves:
    Snapshot names carry `<host>-<utc-timestamp>` so two machines can never
    collide on the same filename; last-N are kept per host, and OneDrive's own
    30-day version history backs even that. The largest backup of each database
-   from each host is kept too, in case a lost one was started again from nothing.
+   from each host is kept too, and the largest whole one, in case a lost one was started again
+   from nothing.
 
 ## Layout of the durable core
 
@@ -100,13 +101,14 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>_<time>_<host>
   `restore` compares them before it touches what is in the local runtime:
   - *A damaged database copy*, or one that can't be read, is left out. The next older one is
     taken, and it says which. If none is whole it exits 1, and that database stays as it is.
-  - *A newer copy that hasn't arrived yet* is named, when its sum has.
+  - *A newer copy that hasn't arrived yet* is named, when its sum has: this machine's, or anyone's
+    if this machine has no copy. Once you move a copy out of `state\`, remove its file in `sums\` too.
   - *A damaged log copy or `instance.json`* is named, and it exits 1 after restoring what it can.
     `restore` uses neither, but the rest of the folder may not have synced either.
   - *A copy without a sum*, from an older `snapshot.py` or not synced yet, is judged by what is in
     it, and `restore` says so. A missing end is noticed there, a changed byte isn't.
   - `status` compares every database and log copy, lists the damaged ones under `damaged`, and
-    then exits 1. Those without a sum are under `not_checked`. Bundles aren't in it: `restore`
+    then exits 1. Those without a sum are under `not_checked` as well. Bundles aren't in it: `restore`
     and `bootstrap.ps1` look at those.
   - `handoff --read` shows a note that was changed since, and says so: you may have edited it.
   - The sums show accidents. They are no proof against someone who can change the folder.
@@ -207,7 +209,8 @@ transport the ecosystem's existing continuance automation already uses
 (`rclone` → an `onedrive:` remote). After `rclone config` once:
 
 ```sh
-rclone copy "$ELI_RUNTIME_SNAPSHOTS" onedrive:DominionLabs/eli-instance/state  # and its files in sums
+rclone copy "$ELI_RUNTIME_SNAPSHOTS" onedrive:DominionLabs/eli-instance/state
+rclone copy "$ELI_CORE/sums" onedrive:DominionLabs/eli-instance/sums
 rclone copy onedrive:DominionLabs/eli-instance/handoffs /tmp/handoffs
 ```
 

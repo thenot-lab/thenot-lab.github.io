@@ -141,6 +141,9 @@ class CutFiles(unittest.TestCase):
                         self.assertEqual(code, 1)
                         self.assertIn(f"{name}: the snapshot is damaged", "".join(out["failed"]))
                         self.assertEqual(len(out["restored"]), 1)
+                        code, out, _ = self.tool(f"a{rows}", "status")
+                        self.assertEqual(code, 1)
+                        self.assertIn(f"{name}: it is no whole database", "".join(json.loads(out)["damaged"]))
                         copy.write_bytes(good)
 
     def test_a_damaged_log_or_manifest_is_named_by_restore_and_status(self):
@@ -176,8 +179,15 @@ class CutFiles(unittest.TestCase):
         saved, = (self.core / "handoffs").iterdir()
         saved.write_bytes("do thé".encode()[:-1])  # inside a letter
         code, out, err = self.tool("a", "handoff", "--read")
-        self.assertEqual((code, out[:6]), (0, "do th\ufffd"))
+        self.assertEqual((code, out[:5], len(out)), (0, "do th", 7))
         self.assertIn(f"warn: {saved.name} may not be whole", err)
+
+    def test_a_letter_that_the_output_cannot_take_is_no_crash(self):
+        note = self.root / "note.md"
+        note.write_text("first \u2192 then", encoding="utf-8")
+        self.env["PYTHONIOENCODING"] = "cp1252"  # as in a pipe on Windows
+        self.assertEqual(self.tool("a", "handoff", "--write", str(note))[0], 0)
+        self.assertEqual(self.tool("a", "handoff", "--read")[:2], (0, "first ? then\n"))
 
     def test_a_damaged_sum_blames_no_good_copy(self):
         self.fill("a", 5)
@@ -187,6 +197,20 @@ class CutFiles(unittest.TestCase):
         for n, data in enumerate((b"", good[:30], good[:-1], b"\xff\xfe" + good)):
             file.write_bytes(data)
             self.assertEqual(self.restore(f"n{n}")[0], 0)
+
+    def test_a_second_save_in_one_second_that_fails_leaves_a_copy_that_can_be_used(self):
+        for stop in (1, 2, 3, 4):
+            self.core = self.root / f"core{stop}"
+            self.env["ELI_CORE"] = str(self.core)
+            self.fill("a", 3)
+            self.snapshot("a", 1)
+            self.fill("a", 3)
+            self.tool("a", "snapshot", "--repo", str(self.repo), at="20261201T000000Z", before=(
+                "n, real = [0], snapshot.os.replace\n"
+                f"def r(a, b):\n    n[0] += 1\n    if n[0] == {stop}: snapshot.os._exit(9)\n    real(a, b)\n"
+                "snapshot.os.replace = r\n"))
+            code, out, err = self.restore(f"n{stop}")
+            self.assertEqual((code, len(out["restored"])), (0, 1), err)
 
     def test_sums_go_when_their_files_do(self):
         self.fill("a", 5)
@@ -248,6 +272,9 @@ class CutFiles(unittest.TestCase):
         self.assertEqual((code, out["restored"]), (1, [f"{new['dbs'][0]} -> eli_memory.db"]))
         self.assertIn("it can't be read: Invalid argument", out["failed"][0])
         self.assertIn(f"The newest good one: {first['telemetry'][0]}", out["failed"][0])
+        (self.core / "sums" / f"{new['telemetry'][0]}.sha256").unlink()  # and the same without a sum
+        code, out, _ = self.restore("b2", before=self.unreadable(self.core / "telemetry" / new["telemetry"][0]))
+        self.assertIn("it can't be read: Invalid argument", out["failed"][0])
         code, out, err = self.restore("c", before=self.unreadable(self.core / "state" / new["dbs"][0]))
         self.assertEqual((code, out["restored"]), (0, [f"{first['dbs'][0]} -> eli_memory.db"]))
         self.assertIn("it can't be read: Invalid argument", err)
@@ -272,7 +299,13 @@ class CutFiles(unittest.TestCase):
         file.rename(self.root / "not-synced-yet")
         code, out, err = self.restore("c")
         self.assertEqual((code, out["restored"]), (0, [f"{first} -> eli_memory.db"]))
-        self.assertIn(f"warn: {second} is newer than the copy that was taken, and isn't here", err)
+        self.assertIn(f"warn: {second} was saved later than the copy that was taken, and isn't here", err)
+        (self.core / "state" / first).rename(self.root / "nor-this-one")  # only the sums are here
+        code, out, err = self.restore("c0")
+        self.assertEqual((code, out["restored"]), (0, []))
+        self.assertIn(f"warn: {first} was saved and isn't here", err)
+        self.assertIn(f"warn: {second} was saved and isn't here", err)
+        (self.root / "nor-this-one").rename(self.core / "state" / first)
         (self.root / "not-synced-yet").rename(file)
         self.assertNotIn("isn't here", self.restore("d")[2])
         for n, damage in enumerate((lambda s: s.write_bytes(s.read_bytes()[:40]), lambda s: s.unlink())):
@@ -281,6 +314,23 @@ class CutFiles(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn(f"warn: {second} could not be compared with what was saved", err)
             self.assertEqual(json.loads(self.tool("a", "status")[1])["not_checked"], [second])
+
+    def test_a_newer_copy_of_another_machine_that_is_not_here_yet_is_named_on_a_new_one(self):
+        for m in "ab":
+            self.fill(m, 1)
+        self.snapshot("a", 1)
+        theirs, = self.snapshot("b", 2)["dbs"]
+        (self.core / "state" / theirs).unlink()
+        self.assertIn(f"warn: {theirs} was saved later", self.restore("new")[2])
+        self.assertNotIn(theirs, self.restore("a", "--force")[2])  # it has its own, and that is the newest of those
+
+    @unittest.skipIf(os.name == "nt", "no file can have such a name there")
+    def test_a_database_with_an_odd_name_is_saved_too(self):
+        self.fill("a", 1)
+        (self.runtime("a") / "eli_memory.db").rename(os.fsdecode(bytes(self.runtime("a")) + b"/caf\xe9.db"))
+        self.fill("a", 1)
+        self.assertEqual(len(self.snapshot("a", 1)["dbs"]), 2)
+        self.assertEqual(len(self.restore("b")[1]["restored"]), 2)
 
     def test_when_every_own_copy_is_damaged_each_is_named_and_so_is_another_machine(self):
         self.fill("a", 5)
@@ -300,7 +350,7 @@ class CutFiles(unittest.TestCase):
         (self.core / "state" / other).write_bytes(b"")
         self.assertEqual(len(self.restore("new")[1]["failed"]), 3)
 
-    def test_a_damaged_copy_is_not_kept_as_the_largest_while_a_whole_one_goes(self):
+    def test_the_largest_copy_and_the_largest_whole_one_are_both_kept(self):
         self.fill("a", 300)
         good, bad = (self.snapshot("a", day)["dbs"][0] for day in (1, 2))
         data = bytearray((self.core / "state" / bad).read_bytes())
@@ -311,8 +361,8 @@ class CutFiles(unittest.TestCase):
         for day in range(3, 9):
             self.snapshot("a", day)
         kept = {p.name for p in (self.core / "state").iterdir()}
-        self.assertIn(good, kept)
-        self.assertNotIn(bad, kept)
+        self.assertLessEqual({good, bad}, kept)  # the damaged one may be readable again later, as one that is only online
+        self.assertEqual(len(kept), 7)
 
     def test_an_empty_database_does_not_stand_in_for_a_damaged_copy_of_a_full_one(self):
         self.fill("a", 5)

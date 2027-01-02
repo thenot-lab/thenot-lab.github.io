@@ -167,9 +167,12 @@ def publish_with_sum(core, tmp_path, dest):
     someone who can change the folder, because they can change the sum too."""
     (core / "sums").mkdir(mode=0o700, exist_ok=True)
     with part_file(core / "sums") as tmp:
-        Path(tmp).write_text(f"{file_hash(tmp_path)}  {os.path.getsize(tmp_path)}  {dest.name}\n", encoding="utf-8")
+        Path(tmp).write_text(f"{file_hash(tmp_path)}  {os.path.getsize(tmp_path)}  {dest.name}\n", encoding="utf-8", errors="replace")
+        if dest.exists():  # a second save in one second: whichever is there when this stops has no wrong sum
+            sum_file(core, dest.name).unlink(missing_ok=True)
+            atomic_publish(tmp_path, dest)
         atomic_publish(tmp, sum_file(core, dest.name))
-    return atomic_publish(tmp_path, dest)
+    return dest if not os.path.exists(tmp_path) else atomic_publish(tmp_path, dest)
 
 
 def read_sum(core, name):
@@ -189,6 +192,9 @@ def damage(core, saved, copy=None):
             return f"it has {size} bytes, and {made[1]} were saved"
         if made and file_hash(copy or saved) != made[0]:
             return "its content isn't what was saved"
+        if not made:
+            with open(copy or saved, "rb") as f:
+                f.read(1)
     except OSError as e:
         return f"it can't be read: {e.strerror}"
     return None
@@ -207,7 +213,9 @@ def sweep(core, runtime):
                 and p.stat().st_mtime < time.time() - PART_KEPT_SECONDS)
     for folder in (runtime, core, *(core / sub for sub in (*CORE_FOLDERS, "sums"))):
         with contextlib.suppress(OSError):  # it isn't there, or can't be read
-            for p in [] if folder.is_symlink() and folder.parent == core else list(folder.iterdir()):
+            if folder.parent == core and folder.resolve() != core.resolve() / folder.name:
+                continue  # a link, or a junction on Windows, to somewhere else
+            for p in list(folder.iterdir()):
                 with contextlib.suppress(OSError):  # in use, or gone
                     if p.is_file() and old(p, r"tmp\w{8}\.part(\.lock|-journal)?"):
                         p.unlink()
@@ -264,12 +272,12 @@ def prune(directory, names, keep=KEEP_PER_HOST, and_largest=False):
         kind = name.rsplit("-", 1)[0]  # all but the stamp; "x-box" on host "box" must not pass for "x"
         mine = sorted(p for p in directory.iterdir() if p.name.rsplit("-", 1)[0] == kind and p.is_file()
                       and p.name <= name and not date_problem(p))
-        largest = None
-        if and_largest and mine[:-keep]:  # of those that are whole, or else of all
+        largest = []
+        if and_largest and mine[:-keep]:  # and the largest whole one, if that is another
             by_size = sorted(mine, key=lambda p: (p.stat().st_size, p.name), reverse=True)
-            largest = next((p for p in by_size if not damage(directory.parent, p)), by_size[0])
+            largest = [by_size[0], *(p for p in by_size if not damage(directory.parent, p))][:2]
         for old in mine[:-keep]:
-            if old != largest:
+            if old not in largest:
                 old.unlink()
                 sum_file(directory.parent, old.name).unlink(missing_ok=True)
 
@@ -562,6 +570,9 @@ def restore_state(core, runtime, force=False, source=None):
     result["failed"] += [f"{name}: refused, and its database has no other backup" for name in refused
                          if database_of(name) not in there]
     result["failed"] += unused_damage(core, source or machine(runtime))
+    sums = {"-".join(p.name.split("-")[1:-2]) for p in (core / "sums").glob("state-*.db.sha256")}
+    for db_stem in sorted(sums - {*groups, *(p.stem for p in runtime.glob("*.db"))}):
+        result["notes"] += not_here(core, db_stem)
     for db_stem, snaps in sorted(groups.items()):
         live = runtime / f"{db_stem}.db"
         if live.exists() and not force:
@@ -607,7 +618,8 @@ def restore_state(core, runtime, force=False, source=None):
                 raise
             result["restored"].append(f"{newest.name} -> {live.name}")
             result["damaged"] += [f"{d} An older copy was taken instead: {newest.name}" for d in damaged]
-            result["notes"] += not_here(core, db_stem, newest) + not_checked(core, newest.name)
+            result["notes"] += not_here(core, db_stem, newest, machine_of(newest) if own else None)
+            result["notes"] += not_checked(core, newest.name)
             result["notes"] += notes_on(newest, snaps, bool(own))
         except OSError as e:  # on Windows, a file another program has open
             result["failed"].append(f"{live.name}: {e.strerror}; close what is using it, or "
@@ -629,13 +641,20 @@ def copy_problem(core, snap, tmp):
     return damage(core, snap, tmp) or (None if _is_sound_db(tmp) else "it is no whole database")
 
 
-def not_here(core, db_stem, taken):
-    """What was saved after the copy that was taken, by the same machine, and isn't in the folder."""
-    kind, date = taken.stem.rsplit("-", 1)
-    missing = [p.stem for p in (core / "sums").glob(f"{glob.escape(kind)}-*.db.sha256")
-               if p.stem.rsplit("-", 1)[0] == kind and Path(p.stem).stem.rsplit("-", 1)[-1] > date
-               and not date_problem(Path(p.stem)) and not (core / "state" / p.stem).exists()]
-    return [f"{name} is newer than the copy that was taken, and isn't here. {LET_IT_SYNC}" for name in sorted(missing)]
+def not_here(core, db_stem, taken=None, name=None):
+    """The copies of a database that were saved and aren't in the folder: those newer than the one that was
+    taken, and of the machine `name` only, if there is one."""
+    missing = []
+    for p in (core / "sums").glob("state-*.db.sha256"):
+        copy = Path(p.stem)  # state-<stem>-<host>-<ts>.db
+        parts = copy.stem.split("-")
+        if (len(parts) >= 4 and "-".join(parts[1:-2]) == db_stem and name in (None, parts[-2])
+                and not date_problem(copy) and not (taken and parts[-1] <= taken.stem.rsplit("-", 1)[-1])
+                and not (core / "state" / copy).exists()):
+            missing.append(copy.name)
+    return [f"{name} was saved {'later than the copy that was taken, ' if taken else ''}and isn't here. Let the folder "
+            "finish syncing and try again. If it was moved out on purpose, remove its file in sums too"
+            for name in sorted(missing)]
 
 
 def unused_damage(core, name):
@@ -770,6 +789,11 @@ def handoff_read(core):
 def status(core, runtime):
     def listing(d, pat):
         return sorted(p.name for p in d.glob(pat))
+    def problem(p):
+        if p.suffix != ".db" or read_sum(core, p.name):
+            return damage(core, p)
+        with part_file(runtime) as tmp:
+            return copy_problem(core, p, tmp)
     saved = [*sorted((core / "state").glob("state-*.db")), *sorted((core / "telemetry").glob("telemetry-*.jsonl"))]
     return {
         "core": str(core),
@@ -779,13 +803,16 @@ def status(core, runtime):
         "repo_bundle": listing(core / "repo", "*.bundle"),
         "handoffs": listing(core / "handoffs", "*.md"),
         "runtime_dbs": listing(runtime, "*.db"),
-        "damaged": [*(f"{p.name}: {why}. {LET_IT_SYNC}" for p in saved if (why := damage(core, p))),
+        "damaged": [*(f"{p.name}: {why}. {LET_IT_SYNC}" for p in saved if (why := problem(p))),
                     *manifest_problem(core)],
         "not_checked": [p.name for p in saved if not read_sum(core, p.name)],
     }
 
 
 def main(argv):
+    for stream in sys.stdout, sys.stderr:  # a pipe on Windows can't take every letter, and none is worth a crash
+        with contextlib.suppress(AttributeError):
+            stream.reconfigure(errors="replace")
     try:
         return run(argv)
     except OSError as e:
