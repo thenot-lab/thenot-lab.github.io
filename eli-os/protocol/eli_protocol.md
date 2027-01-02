@@ -103,14 +103,30 @@ written reason — that is what the Phase 4 roadmap acceptance check verifies.
 How a scan flows through the model tiers (see `routing/routing_policy.md`):
 
 1. **Scan** — Guardian's zero-dependency engine produces raw findings (no LLM).
-2. **Triage + dedup** → Haiku (cheap, high volume).
+   Evidence is the file, line, rule and matched construct, never the source line,
+   so a secret in the code stays out of the report and out of every later step.
+   File and folder names are shown as they are. The report lists what was read and
+   what was skipped, by kind (`scan_coverage`). Links leading outside the folder
+   and links to folders are skipped, and a line is read up to 10,000 characters.
+   With nothing to read, the scan fails instead of reporting.
+2. **Triage** → Haiku (cheap, high volume).
 3. **STRIDE classification** → Sonnet (schema-bound structured output).
 4. **Semantic analysis + exploit-chain reasoning** → Opus (deep work).
 5. **Contested verdict** (models disagree, or cross-system risk) → escalate to
-   top tier with full trace. This is a first-class escalation trigger.
+   top tier with the earlier notes. This is a first-class escalation trigger.
+   Until a model gives a verdict, the finding and the report's `escalated` read
+   "needs a verdict"; `n4: done` only means the finding was put up for one.
 6. **Report** — output in the `net_sec_hardening` output schema, every finding
    carrying evidence per `brain-stack/patterns/evidence_rules.md`, every fix
    tagged with its protocol phase.
+
+In steps 2 to 5 a model sees each finding's rule, place and construct, with the
+scanner's rating and the earlier notes, never the source. It only adds notes, one
+per finding and step, each to a finding it names by id. It can't remove or add a
+finding, and a confidence it suggests stands beside the scanner's own. A note's
+text is the model's own words, cut at 2,000 characters. Findings a model step left
+out are listed in `not_reviewed`, and `model_steps` says what each step did and,
+if it failed, the kind of error.
 
 ## Eli OS self-defense (protocol turned inward)
 

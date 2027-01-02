@@ -123,7 +123,7 @@ guardrails gate → dashboard + feedback review over the shared telemetry log.
 | 1 | `gateway/gateway.py` | 120 |
 | 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 14 |
 | 3 | `orchestration/task_graph.py` | 16 |
-| 4 | `protocol/guardian.py` + `playbooks/` | 9 |
+| 4 | `protocol/guardian.py` + `playbooks/` | 48 |
 | 5 | `observability/guardrails.py` | 29 |
 | 6 | `observability/dashboard.py`, `observability/review.py` | 31 |
 | 7 | `deploy/` (launcher, BRA.Y.AI entry, systemd unit) | — (smoke: serve → `/healthz` → telemetry) |
