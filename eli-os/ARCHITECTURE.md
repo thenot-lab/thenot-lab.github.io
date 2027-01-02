@@ -35,7 +35,7 @@ Stateless service; horizontally scalable but sized for one box.
   refine and push back a recommended approach; the router records the verdict.
 - **Budget guards.** A daily token ceiling per project, checked before each call; a
   cap on `max_tokens` per tier; top-tier share target ≤10% of requests (alert when
-  trending above). There is no ceiling for all projects together.
+  trending above). List every project in `memory/policy_seed.json` and give it a ceiling.
 
 ## 3. Tooling & integrations layer
 

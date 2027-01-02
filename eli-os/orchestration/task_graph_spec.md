@@ -69,7 +69,7 @@ visible and auditable.
 
 | Situation | Handling |
 |-----------|----------|
-| Node fails (tool error, timeout) | Auto-retry (up to `max_retries`, default 2, exponential backoff) **only if the node is idempotent** — pure model calls and reads. A node that fired an external action retries only if the action tool supports an idempotency key + dedup; a node with an `irreversible` action is **never** auto-retried (it may have partially succeeded before the timeout — surface to the planner and the guardrail gate instead). Exhausted retries → `failed`, surfaced to the planner. |
+| Node fails (tool error, timeout) | Auto-retry (up to `max_retries`, default 2, exponential backoff) **only if the node is idempotent** — pure model calls and reads. A node that fired an external action retries only if the action tool supports an idempotency key + dedup; a node with an `irreversible` action is **never** auto-retried (it may have partially succeeded before the timeout — surface to the planner and the guardrail gate instead). Exhausted retries → `failed`, surfaced to the planner: the result's `errors` gives each failed node's reason in one line: the error's type and its cause's, and its text only for a class marked `own_text`, whose text we wrote ourselves. |
 | Opus node stalls | Escalate that node to the top tier with full trace (`routing/model_tree.json#escalation`); status → `escalated`. |
 | Downstream depends on a failed node | Planner decides: substitute, re-plan, or return partial with the gap named explicitly (never silently drop). |
 

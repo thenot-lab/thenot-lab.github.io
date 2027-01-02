@@ -7,10 +7,15 @@
   never auto-retries
 """
 
+import sys
 import unittest
+from pathlib import Path
 
 import task_graph
 from task_graph import Node, TaskGraph, guardian_graph
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gateway"))
+from gateway import CallerError as OwnError  # noqa: E402
 
 
 def stub(name, conf=0.9):
@@ -86,6 +91,44 @@ class RetryPolicyTests(unittest.TestCase):
         agg = g.execute()
         self.assertEqual(agg["statuses"]["a"], "failed")
         self.assertEqual(state["calls"], 1)  # irreversible overrides everything
+
+
+class FailureReasonTests(unittest.TestCase):
+    def reason(self, error):
+        def fail(results):
+            raise error
+        return TaskGraph([Node("a", fail, max_retries=0)]).execute()["errors"]["a"]
+
+    def test_the_result_says_why_a_step_failed(self):
+        def fail(results):
+            raise OwnError("the model API answered HTTP 529")
+        flaky = iter([RuntimeError("once"), None])
+
+        def works_later(results):
+            error = next(flaky)
+            if error:
+                raise error
+            return {"output": "ok"}
+        seen = []
+        agg = TaskGraph([Node("a", fail, max_retries=1), Node("b", stub("b"), depends_on=["a"]),
+                         Node("c", works_later)], review_fn=lambda agg: seen.append(agg["errors"])).execute()
+        self.assertEqual(agg["errors"], {"a": "CallerError: the model API answered HTTP 529"})
+        self.assertEqual(seen, [agg["errors"]])
+        self.assertEqual(agg["statuses"], {"a": "failed", "b": "blocked", "c": "done"})
+        self.assertEqual(TaskGraph([Node("a", stub("a"))]).execute()["errors"], {})
+
+    def test_only_a_text_we_wrote_ourselves_is_given(self):
+        self.assertEqual(self.reason(ValueError("Invalid header value b'FAKE-KEY'")), "ValueError")
+        self.assertEqual(self.reason(OwnError("first\nsecond " + "x" * 400)), ("CallerError: first second " + "x" * 400)[:300])
+        for error, reason in ((OwnError("no luck"), "CallerError (from KeyError): no luck"),
+                              (RuntimeError("no luck"), "RuntimeError (from KeyError)")):
+            error.__cause__ = KeyError("FAKE-KEY")
+            self.assertEqual(self.reason(error), reason)
+
+    def test_an_error_whose_text_cannot_be_made_fails_its_own_step_only(self):
+        for base in (ValueError, OwnError):
+            broken = type("Broken", (base,), {"__str__": lambda self: 1 / 0})
+            self.assertEqual(self.reason(broken()), "Broken")
 
 
 class DependencyTests(unittest.TestCase):

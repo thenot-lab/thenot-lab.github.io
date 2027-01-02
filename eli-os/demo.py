@@ -27,6 +27,9 @@ import dashboard          # noqa: E402
 import review             # noqa: E402
 
 
+RUNS = "practice runs, shown as if real"
+
+
 def main(argv):
     tel = Path(tempfile.mkdtemp()) / "telemetry.jsonl"
     gateway.TELEMETRY_PATH = tel  # route all layers' telemetry to one log
@@ -56,7 +59,7 @@ def main(argv):
 
     # 3. Guardian — scan a fixture through the tiered pipeline.
     fixture = Path(tempfile.mkdtemp()) / "app.py"
-    fixture.write_text('import hashlib\nAPI_KEY="EXAMPLE-not-a-real-secret"\nh=hashlib.md5(x)\n')
+    fixture.write_text('import hashlib\nAPI_KEY="EXAMPLE-not-a-real-secret"\nh=hashlib.md5(x)\n', encoding="utf-8")
     report = guardian.run_guardian(str(fixture.parent))
 
     # 4. Guardrails — injection-flagged content must not trigger an action.
@@ -68,11 +71,12 @@ def main(argv):
                              "blast_radius": "all customer records"})
 
     # 5. Observability — signals + feedback review over the combined telemetry.
-    records = dashboard.load_records(tel)
+    # Every call here is a practice run, which the dashboard leaves out. The demo shows them as real.
+    records = [{**r, "dry_run": False} for r in dashboard.load_records(tel)]
     signals = dashboard.compute_signals(records)
     suggestions = review.generate_suggestions(records)
 
-    print("=== Eli OS end-to-end ===")
+    print(f"=== Eli OS end-to-end ({RUNS}) ===")
     print(f"1. gateway     : {signals['total_calls']} calls, tiers={signals['tier_mix']}")
     print(f"2. memory      : handoff carries {len(handoff['short_term_context']['intermediate_outputs'])} "
           f"outputs (summary={handoff['is_summary']}), {len(handoff['relevant_memory'])} memory hit(s)")
@@ -91,7 +95,7 @@ def main(argv):
             print("error: --html requires a path argument", file=sys.stderr)
             return 2
         out = argv[idx + 1]
-        Path(out).write_text(dashboard.render_html(signals))
+        Path(out).write_text(dashboard.render_html(signals, RUNS), encoding="utf-8")
         print(f"wrote dashboard -> {out}")
     return 0
 
