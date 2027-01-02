@@ -335,6 +335,11 @@ class CutFiles(unittest.TestCase):
                 self.assertEqual(said("new"), [file])
                 self.assertEqual(said("a"), [log] if file == log else [])  # the fingerprint here tells it is whole
             kept.write_bytes(whole)
+        bundle = self.core / "repo" / name
+        bundle.write_bytes(bundle.read_bytes()[:-30])
+        (self.core / "sums" / f"{name}.sha256").unlink()
+        code, found, _ = self.restore("new", "--force")  # damaged is said once, not as unchecked too
+        self.assertEqual((code, [n for n in found["notes"] if name in n]), (1, []))
 
     def test_a_newer_copy_of_another_machine_that_is_not_here_yet_is_named_on_a_new_one(self):
         for m in "ab":

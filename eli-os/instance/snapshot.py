@@ -666,7 +666,7 @@ def restore_state(core, runtime, force=False, source=None):
                          if database_of(name) not in there]
     damaged, unchecked = unused_damage(core, source or machine(runtime))
     result["failed"] += damaged + ([bad_bundle] if bad_bundle else [])
-    result["notes"] += unchecked + unchecked_bundle(core, runtime)
+    result["notes"] += unchecked + ([] if bad_bundle else unchecked_bundle(core, runtime))
     if (gone := missing_bundle(core)) and gone != bad_bundle:
         result["notes"].append(gone)
     sums = {"-".join(p.name.split("-")[1:-2]) for p in (core / "sums").glob("state-*.db.sha256")}
