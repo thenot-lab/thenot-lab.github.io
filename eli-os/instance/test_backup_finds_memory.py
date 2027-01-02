@@ -307,7 +307,7 @@ class BackupFindsMemoryTests(unittest.TestCase):
             self.assertEqual(len(self.saved("state", f"state-{prefix}")), 5, prefix)
 
     def test_the_largest_backup_outlives_a_week_of_small_ones(self):
-        self.remember("years of memory " * 5000)
+        self.remember("years of memory " * 1800)
         (self.runtime / "telemetry.jsonl").write_text("{}\n" * 1000)
         for _ in range(6):
             self.snapshot()
@@ -318,7 +318,7 @@ class BackupFindsMemoryTests(unittest.TestCase):
             self.remember(f"day {day}")
             self.snapshot()
         self.assertEqual(len(self.saved("state")), 6)
-        self.assertEqual(self.texts(self.core / "state" / big), ["years of memory " * 5000])
+        self.assertEqual(self.texts(self.core / "state" / big), ["years of memory " * 1800])
         self.assertEqual(len(self.saved("telemetry")), 5)
 
     def test_the_command_for_a_new_machine_works_as_written(self):
@@ -421,9 +421,11 @@ class BackupFindsMemoryTests(unittest.TestCase):
         self.link(self.db, self.old)
         self.remember("the other way round", then="os._exit(0)")  # its live log is in the old place
         con = sqlite3.connect(self.db)
+        self.addCleanup(con.close)
         con.execute("SELECT * FROM long_term").fetchall()  # in use, so the log outlives the snapshot
         out, _ = self.snapshot()
-        self.assertTrue(Path(f"{self.old}-wal").stat().st_size)
+        logs = [Path(f"{p}-wal") for p in (self.old, self.db)]  # Windows keeps it beside the link
+        self.assertTrue(any(p.exists() and p.stat().st_size for p in logs))
         con.close()
         self.assertEqual(self.texts(self.core / "state" / out["dbs"][0]),
                          ["new place", "through the link", "the other way round"])

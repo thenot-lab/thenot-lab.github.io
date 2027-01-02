@@ -29,6 +29,14 @@ SCRIPT = (HERE / "bootstrap.ps1").read_text(encoding="utf-8")
 GITHUB = re.search(r'^\$GitHub = "(.+)"$', SCRIPT, re.M)[1]
 
 
+def remove(folder):
+    """git's objects are read-only files, and Windows deletes no such file."""
+    for path in folder.rglob("*"):
+        if path.is_file():
+            path.chmod(0o600)
+    shutil.rmtree(folder)
+
+
 class Stopped(Exception):
     """The script's own throw."""
 
@@ -191,7 +199,7 @@ class BundleTests(unittest.TestCase):
         return Setup(self.core, self.root / machine, host or machine, self.env).run()
 
     def lose(self, machine):
-        shutil.rmtree(self.root / machine)
+        remove(self.root / machine)
 
     def refs(self, machine):
         lines = self.git(machine, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
@@ -271,7 +279,7 @@ class BundleTests(unittest.TestCase):
         self.run_git("clone", "-q", str(self.github), str(self.repo("a")))
         lost = self.commit("a", "not-pushed")
         name = self.backup("a")[0]
-        shutil.rmtree(self.repo("a"))
+        remove(self.repo("a"))
         self.run_git("clone", "-q", str(self.github), str(self.repo("a")))
         err = self.backup("a")[1]
         kept, = [n for n in self.names() if n != name]
@@ -419,13 +427,13 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(self.refs("x")["refs/heads/not-pushed"], lost)
 
         (self.folder / good).unlink()
-        shutil.rmtree(self.repo("x"))
+        remove(self.repo("x"))
         said = self.setup_script("x")
         self.assertIn("bundles not used: eli-x.bundle", said)
         self.assertEqual(self.refs("x")["refs/remotes/origin/main"], self.git("github", "rev-parse", "main"))
 
         for repo in ("github", "x"):
-            shutil.rmtree(self.repo(repo))
+            remove(self.repo(repo))
         with self.assertRaisesRegex(Stopped, "There is no repo: no bundle in .+ could be used, and GitHub"):
             self.setup_script("x")
         self.assertFalse(self.repo("x").exists())
@@ -443,7 +451,7 @@ class BundleTests(unittest.TestCase):
         (self.repo("x") / ".git").mkdir()  # as a clone that was killed may leave it
         self.assertIn("not every branch came out", self.setup_script("x"))
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), "")
-        shutil.rmtree(self.repo("x"))
+        remove(self.repo("x"))
         self.repo("x").mkdir()  # an empty one is fine
         self.setup_script("x")
         self.assertIn("refs/heads/main", self.refs("x"))
@@ -500,7 +508,7 @@ class BundleTests(unittest.TestCase):
         before = self.refs("a")
         self.assertIn(f"{name} CHANGED", self.setup_script("a"))
         self.assertEqual(self.refs("a"), before)
-        shutil.rmtree(self.repo("a"))
+        remove(self.repo("a"))
         said = self.setup_script("a")
         self.assertIn(f"bundles not used: {name}", said)
         self.assertNotIn("refs/heads/planted", self.refs("a"))  # it came from GitHub
