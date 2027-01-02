@@ -113,8 +113,9 @@ def classify(request, policy):
     for field in ("project", "task_type"):
         if not isinstance(request.get(field), (str, type(None))):
             raise CallerError(f"{field} must be text")
-    if not isinstance(request.get("request_id"), (str, int, float, type(None))):
-        raise CallerError("request_id must be text or a number")
+    for field in ("request_id", "session_id", "task_id", "node_id"):  # all four go into the log
+        if not isinstance(request.get(field), (str, int, float, type(None))):
+            raise CallerError(f"{field} must be text or a number")
     flags = request.get("risk_flags") or []
     if isinstance(flags, dict):  # {"flag": true}: one that is false is not raised
         flags = [f for f, on in flags.items() if on]
@@ -518,8 +519,12 @@ def gate_record(request_id, principal, kind, action, decision_str,
 
 def _log_line(line):
     """One line of the log, as observability/dashboard.py reads it too: a broken byte spoils its own
-    character and not the record, and a byte order mark is skipped. ValueError if it isn't JSON."""
-    return json.loads(line.decode("utf-8-sig", "replace"))
+    character and not the record, and a byte order mark is skipped. ValueError if it isn't JSON, or
+    is nested too deep to read."""
+    try:
+        return json.loads(line.decode("utf-8-sig", "replace"))
+    except RecursionError:
+        raise ValueError("nested too deep") from None
 
 
 def top_tier_share(path=None):
@@ -881,7 +886,7 @@ class Handler(BaseHTTPRequestHandler):
         """The status and the JSON for a POST that may go on."""
         try:
             request = json.loads(body or b"{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             raise CallerError("invalid JSON") from None
         if self.path == "/route":
             decision = route(request, self.policy)  # route-only: no telemetry

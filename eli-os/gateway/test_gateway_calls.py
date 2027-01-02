@@ -426,6 +426,25 @@ class LogLineTests(CallsTestCase):
             self.log.write_bytes(line.replace(b"?", b"\xff") + b"\n")
             self.assertEqual(gateway.top_tier_share(), 1)
 
+    def test_a_line_nested_too_deep_stops_no_count(self):
+        line = json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "record": "model_call", "tier": "top",
+                           "project": "companionbot", "tokens": {"in": 5}})
+        deep = "[" * 200_000 + "]" * 200_000
+        self.log.write_text(f"{line}\n{deep}\n{line}\n", encoding="utf-8")
+        self.assertEqual(gateway.tokens_used_today("companionbot"), 10)
+        with mock.patch.object(gateway, "_SHARE_CACHE", {}):
+            self.assertEqual(gateway.top_tier_share(), 1)
+
+    def test_an_id_that_is_a_list_never_reaches_the_log(self):
+        for field in ("request_id", "session_id", "task_id", "node_id"):
+            for value in ([], {}, [[["x"]]]):
+                for practice in (True, False):
+                    with self.subTest(field=field, value=value, practice=practice):
+                        with self.assertRaises(gateway.CallerError):
+                            self.complete(**{field: value}, dry_run=practice)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(len(self.api.seen), 0)
+
 
 class PracticeRunTests(CallsTestCase):
     def test_a_practice_run_is_marked_and_a_real_call_is_not(self):

@@ -6,6 +6,8 @@
 Offline: synthetic telemetry records; no network.
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -73,6 +75,26 @@ class SignalTests(unittest.TestCase):
             log.write_text('[]\n7\nnull\n"x"\n{"record":"model_call","project":[]}\n{"broken\n' + json.dumps(model_call("opus", "claude-opus-4-8")),
                            encoding="utf-8")
             self.assertEqual(dashboard.compute_signals(dashboard.load_records(log))["total_calls"], 1)
+
+    def test_one_odd_line_stops_neither_the_page_nor_the_review(self):
+        good = {"record": "model_call", "project": "consulting", "ts": "2027-01-01T00:00:00+00:00", "tokens": {"in": 1}}
+        odd = [json.dumps({**good, **change}) for change in (
+            {"tier": []}, {"tier": {}}, {"ts": 5}, {"project": []}, {"outcome": [1]}, {"route_reason": {}},
+            {"model": [], "escalated": True}, {"escalation_trigger": [], "escalated": True},
+            {"tokens": "abc"}, {"tokens": {"in": "9"}}, {"tokens": {"in": float("nan")}}, {"tokens": [1]},
+            {"other_attempts": {"a": 1}}, {"other_attempts": [3]}, {"other_attempts": [{"model": [], "out": 1}]},
+            {"unknown_tokens": "many"}, {"record": "gate", "decision": []}, {"record": "gate", "kind": {}},
+            {"record": "gate", "kind": "rbac_denial", "principal": []})]
+        for line in (*odd, "[" * 200_000, "[" * 200_000 + "]" * 200_000):
+            with self.subTest(line=line[:150]), tempfile.TemporaryDirectory() as tmp:
+                log, said = Path(tmp) / "t.jsonl", io.StringIO()
+                log.write_text(json.dumps(good) + "\n" + line + "\n", encoding="utf-8")
+                with contextlib.redirect_stderr(said):
+                    records = dashboard.load_records(log)
+                    dashboard.render_html(dashboard.compute_signals(records))
+                    review.generate_suggestions(records)
+                self.assertEqual(records, [good])
+                self.assertIn("1 line(s)", said.getvalue())
 
     def test_a_broken_byte_or_a_byte_order_mark_loses_no_record(self):  # the gateway counts both too
         with tempfile.TemporaryDirectory() as tmp:
