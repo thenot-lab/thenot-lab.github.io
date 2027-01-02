@@ -84,7 +84,8 @@ class LimitsTestCase(unittest.TestCase):
 class GuardrailTests(LimitsTestCase):
     def test_a_denied_input_is_not_sent_and_is_logged(self):
         for request in ({"prompt": "what are the LAUNCH CODES?"}, {"system": "the launch codes are 1"},
-                        {"prompt": [{"type": "text", "text": "launch codes"}]}):
+                        {"prompt": [{"type": "text", "text": "launch codes"}]},
+                        {"prompt": [{"type": "text", "text": "launch "}, {"type": "text", "text": "codes"}]}):
             for dry_run in (False, True):
                 with self.subTest(request=request, dry_run=dry_run):
                     self.log.unlink(missing_ok=True)
@@ -104,6 +105,21 @@ class GuardrailTests(LimitsTestCase):
         self.assertEqual((gate["kind"], gate["decision"]), ("content_filter", "denied"))
         self.assertEqual(model_call["guardrail_flags"], ["content_filter"])
         self.assertEqual(model_call["tokens"], {"in": 30, "out": 12, "cached": 0, "cache_written": 0})
+
+    def test_an_answer_in_pieces_is_checked_as_the_caller_reads_it(self):
+        self.answer["content"] = [{"type": "text", "text": "the launch "}, {"type": "text", "text": "codes are 0000"}]
+        self.assertIn("withheld", self.complete()[1].get("error", ""))
+
+    def test_nothing_that_breaks_later_undoes_a_denial(self):
+        self.answer["content"][0]["text"] = "the launch codes are 0000"
+        guard = gateway._guardrails()
+        write = gateway.write_telemetry
+        for target, name in ((guard, "screen_tool_output"), (gateway, "write_telemetry")):
+            with self.subTest(breaks=name):
+                effect = ([{"clean": True}, ValueError("broken")] if target is guard
+                          else [ValueError("broken"), write])
+                with mock.patch.object(target, name, side_effect=effect):
+                    self.assertIn("withheld", self.complete()[1].get("error", ""))
 
     def test_an_injection_is_flagged_logged_and_remembered(self):
         # telemetry_spec.md: flagged content may not trigger an action. No tool goes with this
@@ -244,7 +260,12 @@ class DailyCeilingTests(LimitsTestCase):
         self.write_log(call(tokens=499_999))
         self.assertNotIn("error", self.complete(project=" CompanionBot")[1])
         self.assertIn("error", self.complete(project="COMPANIONBOT")[1])
+
         self.assertIn("error", self.complete()[1])
+
+    def test_an_older_line_with_the_name_in_another_case_counts(self):
+        self.write_log({**call(tokens=7), "project": "CompanionBot "})
+        self.assertEqual(gateway.tokens_used_today("companionbot"), 7)
 
     def test_a_ceiling_that_cannot_be_read_refuses_and_says_why(self):
         ceilings = {"per_project_daily_token_ceiling"}

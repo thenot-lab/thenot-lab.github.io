@@ -38,7 +38,7 @@ def load_records(path):
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(record, dict):
+        if isinstance(record, dict) and isinstance(record.get("project"), (str, type(None))):
             records.append(record)
     return records
 

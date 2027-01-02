@@ -89,7 +89,7 @@ def generate_suggestions(records, policy_store=None):
     #    day. Tally tokens per project and UTC day in one pass.
     tokens_by_project = defaultdict(Counter)
     for r in calls:
-        tokens_by_project[r.get("project")][(r.get("ts") or "")[:10]] += gateway.call_tokens(r)
+        tokens_by_project[gateway.project_key(r.get("project"))][(r.get("ts") or "")[:10]] += gateway.call_tokens(r)
     for project, by_day in tokens_by_project.items():
         ceiling = policy.daily_ceiling(project)
         day, most = by_day.most_common(1)[0]

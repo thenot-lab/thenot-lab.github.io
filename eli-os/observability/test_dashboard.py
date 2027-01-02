@@ -66,7 +66,7 @@ class SignalTests(unittest.TestCase):
     def test_a_line_that_is_no_record_is_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "telemetry.jsonl"
-            log.write_text('[]\n7\nnull\n"x"\n{"broken\n' + json.dumps(model_call("opus", "claude-opus-4-8")))
+            log.write_text('[]\n7\nnull\n"x"\n{"record":"model_call","project":[]}\n{"broken\n' + json.dumps(model_call("opus", "claude-opus-4-8")))
             self.assertEqual(dashboard.compute_signals(dashboard.load_records(log))["total_calls"], 1)
 
     def test_escalation_mix_counts_triggers(self):
@@ -154,7 +154,7 @@ class ReviewTests(unittest.TestCase):
                               tokens={"in": tokens, "out": 0, "cached": 0})
         recs = [used(100_000, day) for day in range(10, 20)]  # a million in ten days, never 250,000 in one
         self.assertEqual(review.generate_suggestions(recs), [])
-        recs += [used(150_000, 12), used(200_000, 14), used(900_000, 14, "consulting")]
+        recs += [used(150_000, 12), used(200_000, 14, "Site_DevTools"), used(900_000, 14, "consulting")]
         [only] = review.generate_suggestions(recs)
         self.assertEqual(only["evidence"], {"project": "site_devtools", "day": "2026-07-14", "tokens": 300_000,
                                             "ceiling": 250_000, "days": 2})

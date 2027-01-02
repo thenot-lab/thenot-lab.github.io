@@ -95,6 +95,11 @@ def load_policy(path=POLICY_PATH):
         return json.load(f)
 
 
+def project_key(name):
+    """A project's name as our tables write it: lower case. Older log lines may differ."""
+    return name.strip().lower() if isinstance(name, str) else name
+
+
 def classify(request, policy):
     """Derive routing features. Explicit fields win; content heuristics fill gaps."""
     if not isinstance(request, dict):
@@ -120,7 +125,7 @@ def classify(request, policy):
     project, prompt = request.get("project"), request.get("prompt")
     text = prompt if isinstance(prompt, str) else _block_text(prompt)
     features = {  # project names are lower case in our tables
-        "project": project and project.strip().lower(),
+        "project": project_key(project),
         "task_type": request.get("task_type"),
         "risk_flags": [flag_name(f) for f in flags],
         "interactive": request.get("interactive", True),
@@ -504,11 +509,11 @@ def tokens_used_today(project, path=None):
                 try:
                     rec = json.loads(line)
                     if rec["record"] == "model_call" and rec["ts"][:10] == day:
-                        used[rec["project"]] += call_tokens(rec)
+                        used[project_key(rec["project"])] += call_tokens(rec)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # a broken line, or one that isn't a record
             _USE_CACHE[str(path)] = (version, offset, used)
-    return used[project]
+    return used[project_key(project)]
 
 
 def _log_private(decision, text):
@@ -535,7 +540,7 @@ def _log_gate(record):
         return
     try:
         write_telemetry(record)
-    except OSError as e:  # the decision stands, logged or not
+    except Exception as e:  # noqa: BLE001 — the decision stands, logged or not
         _log_private(record, f"{record['kind']} {record['decision']}, but the log can't be written: {str(e)!r}")
 
 
@@ -561,10 +566,11 @@ def _texts(value):
 def _check(decision, where, *content):
     """Run the content filter and the injection screen. Returns the call's guardrail_flags."""
     request_id = decision["request_id"]
+    flags = []
     try:
-        text = "\n".join(_texts(content))
+        # Blocks are also read joined, as extract_text() joins them for the caller.
+        text = "\n".join(_texts(content) + [_block_text(c) for c in content])
         guard = _guardrails()
-        flags = []
         if not guard.content_filter(request_id, text)["allowed"]:
             flags.append("content_filter")
         if not guard.screen_tool_output(request_id, text, source=where)["clean"]:
@@ -573,7 +579,7 @@ def _check(decision, where, *content):
     except Exception as e:  # noqa: BLE001 — whatever broke, the check did not run
         _log_private(decision, f"the guardrails could not check the {where}: {type(e).__name__} {str(e)!r}")
         decision["alerts"].append(f"guardrails_not_run:{where}")
-        return ["not_checked"]
+        flags.append("not_checked")  # what was found before it broke still counts
     return flags
 
 

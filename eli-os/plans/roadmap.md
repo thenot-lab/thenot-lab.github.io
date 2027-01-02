@@ -120,7 +120,7 @@ guardrails gate → dashboard + feedback review over the shared telemetry log.
 
 | Phase | Module(s) | Tests |
 |-------|-----------|-------|
-| 1 | `gateway/gateway.py` | 91 |
+| 1 | `gateway/gateway.py` | 94 |
 | 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 13 |
 | 3 | `orchestration/task_graph.py` | 13 |
 | 4 | `protocol/guardian.py` + `playbooks/` | 9 |
