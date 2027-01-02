@@ -9,7 +9,7 @@ projects. It rests on three real levers and rejects the fake one.
 |-------|----------------------|----------------|
 | **Tier-fit routing** | Runs each task on the cheapest tier that clears its bar; reserves the top tier for the ~10% that need it. | `routing/model_tree.json`, `routing/routing_policy.md` |
 | **Prompt caching** | Discounts the repeated stable prefix (global + project + patterns + workflow) within the cache window. | `brain-stack/cache/cache_key_schema.md`, `brain-stack/prompts/prompt_reasoner.md` |
-| **Batch API** | Discounts async, non-interactive bulk jobs. | `routing/model_tree.json#budget_guards`, `brain-stack/batch/` |
+| **Batch API** | Discounts async, non-interactive bulk jobs. | Not built yet: `routing/model_tree.json#budget_guards` marks the jobs, and the gateway sends them at full price |
 | ~~Re-tiered billing~~ | **Not a thing.** You're billed for the model that runs, at its rate. No amount of scaffolding changes that. | rejected in every spec |
 
 The durable asset is the **artifacts** — routing policy, workflows, playbooks,
@@ -57,8 +57,8 @@ billing tier (always follows the model that runs).
 ## Budgeting
 
 - Per-project **daily token ceilings** in the policy store
-  (`memory/context_memory_spec.md`). Breach → defer to batch or block
-  non-essential work, not a silent overspend.
+  (`memory/context_memory_spec.md`). Once one is reached the gateway refuses
+  the project's calls until 00:00 UTC, not a silent overspend.
 - **Cost per project/day** on the dashboard; **cost per resolved task** as the
   efficiency metric (falling = optimization working).
 - New task = new chat: stale context is silent token spend and pollutes routing.

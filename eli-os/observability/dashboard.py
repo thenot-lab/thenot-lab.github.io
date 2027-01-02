@@ -14,13 +14,16 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-# $ per 1M tokens (input, output). Cached input ~0.1x input.
+# $ per 1M tokens (input, output).
 MODEL_RATES = {
     "claude-haiku-4-5": (1.00, 5.00),
     "claude-sonnet-5": (3.00, 15.00),
     "claude-opus-4-8": (5.00, 25.00),
     "claude-fable-5": (10.00, 50.00),
 }
+# Times the input rate: input read from the cache, and input written to it. The write rate
+# is the one for the 5-minute cache, which is what the gateway asks for.
+CACHE_READ_RATE, CACHE_WRITE_RATE = 0.1, 1.25
 TOP_TIER_ALERT = 0.15
 CACHE_HIT_FLOOR = 0.70
 
@@ -32,9 +35,11 @@ def load_records(path):
         if not line:
             continue
         try:
-            records.append(json.loads(line))
+            record = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(record, dict) and isinstance(record.get("project"), (str, type(None))):
+            records.append(record)
     return records
 
 
@@ -44,10 +49,10 @@ def estimate_cost(rec):
         return 0.0
     in_rate, out_rate = rates
     tok = rec.get("tokens", {})
-    cached = tok.get("cached", 0)
-    fresh_in = max(0, tok.get("in", 0) - cached)
-    return (fresh_in * in_rate + cached * in_rate * 0.1
-            + tok.get("out", 0) * out_rate) / 1_000_000
+    # "in" already leaves out the input that was read from or written to the cache.
+    units_in = (tok.get("in", 0) + tok.get("cached", 0) * CACHE_READ_RATE
+                + tok.get("cache_written", 0) * CACHE_WRITE_RATE)
+    return (units_in * in_rate + tok.get("out", 0) * out_rate) / 1_000_000
 
 
 def compute_signals(records):

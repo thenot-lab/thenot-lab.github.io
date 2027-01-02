@@ -6,7 +6,10 @@
 Offline: synthetic telemetry records; no network.
 """
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import dashboard
 import review
@@ -50,8 +53,21 @@ class SignalTests(unittest.TestCase):
         full = dashboard.estimate_cost(model_call("opus", "claude-opus-4-8",
                                                   tokens={"in": 1000, "out": 0, "cached": 0}))
         cached = dashboard.estimate_cost(model_call("opus", "claude-opus-4-8",
-                                                    tokens={"in": 1000, "out": 0, "cached": 1000}))
+                                                    tokens={"in": 0, "out": 0, "cached": 1000}))
         self.assertLess(cached, full)  # cache read ~0.1x
+
+    def test_each_kind_of_input_is_priced_once(self):
+        # opus: $5 per 1M in, a tenth of that read from the cache, 1.25 times that written to it
+        for tokens, cost in (({"in": 1000, "out": 0, "cached": 1000}, 0.0055),
+                             ({"in": 0, "out": 0, "cached": 0, "cache_written": 1000}, 0.00625),
+                             ({"in": 100, "out": 200, "cached": 4000, "cache_written": 300}, 0.009375)):
+            self.assertAlmostEqual(dashboard.estimate_cost(model_call("opus", "claude-opus-4-8", tokens=tokens)), cost)
+
+    def test_a_line_that_is_no_record_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "telemetry.jsonl"
+            log.write_text('[]\n7\nnull\n"x"\n{"record":"model_call","project":[]}\n{"broken\n' + json.dumps(model_call("opus", "claude-opus-4-8")))
+            self.assertEqual(dashboard.compute_signals(dashboard.load_records(log))["total_calls"], 1)
 
     def test_escalation_mix_counts_triggers(self):
         recs = [model_call("top", "claude-fable-5", escalated=True,
@@ -131,6 +147,24 @@ class ReviewTests(unittest.TestCase):
         recs.append(model_call("top", "claude-fable-5", cache_hit=True))
         [only] = review.generate_suggestions(recs)
         self.assertEqual(only["evidence"], {"route_reason": "rule:top", "count": 1})
+
+    def test_the_daily_ceiling_is_compared_with_one_day_at_a_time(self):
+        def used(tokens, day, project="site_devtools"):
+            return model_call("haiku", "claude-haiku-4-5", project, cache_hit=True, ts=f"2026-07-{day}T00:00:00",
+                              tokens={"in": tokens, "out": 0, "cached": 0})
+        recs = [used(100_000, day) for day in range(10, 20)]  # a million in ten days, never 250,000 in one
+        self.assertEqual(review.generate_suggestions(recs), [])
+        recs += [used(150_000, 12), used(200_000, 14, "Site_DevTools"), used(900_000, 14, "consulting")]
+        [only] = review.generate_suggestions(recs)
+        self.assertEqual(only["evidence"], {"project": "site_devtools", "day": "2026-07-14", "tokens": 300_000,
+                                            "ceiling": 250_000, "days": 2})
+
+    def test_a_day_that_ends_on_the_ceiling_exactly_has_reached_it(self):
+        recs = [model_call("haiku", "claude-haiku-4-5", "site_devtools", cache_hit=True, ts=f"2026-07-{day}T00:00:00",
+                           tokens={"in": 100_000, "out": 50_000, "cached": 60_000, "cache_written": 40_000})
+                for day in (10, 11)]
+        [only] = review.generate_suggestions(recs)
+        self.assertEqual((only["evidence"]["tokens"], only["evidence"]["days"]), (250_000, 2))
 
     def test_healthy_telemetry_yields_no_alarms(self):
         # Mostly cheap tiers, all cache hits -> no routing/prompt suggestions.

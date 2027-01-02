@@ -51,8 +51,16 @@ single admin, one box, zero/low dependency.
 ## Phase 5 — Guardrails + self-defense ✅ (`observability/guardrails.py`)
 
 - **Deliverable:** RBAC, content filter, prompt-injection screen on
-  tool/connector output, and the irreversible-action gate — all enforced in the
-  gateway; guardrail outcomes in telemetry.
+  tool/connector output, and the irreversible-action gate; guardrail outcomes
+  in telemetry.
+- **Where it runs:** the gateway's `complete()` runs the content filter and the
+  injection screen before and after every model call, and refuses a project that
+  has reached its daily token ceiling. RBAC and the action gate are
+  `check_action()`, which a program with tools calls before it uses one. The
+  gateway gives models no tools, so today only the demo and the tests call it.
+- **Not built:** the Batch API (batch jobs go out as ordinary full-price calls and
+  are logged that way), the confirmation step that follows a pause, and the
+  high-impact review pass.
 - **Acceptance:** an injected instruction in fetched content cannot trigger an
   action tool without the gate; an irreversible action pauses for confirmation
   with blast radius stated.
@@ -112,12 +120,12 @@ guardrails gate → dashboard + feedback review over the shared telemetry log.
 
 | Phase | Module(s) | Tests |
 |-------|-----------|-------|
-| 1 | `gateway/gateway.py` | 39 |
+| 1 | `gateway/gateway.py` | 94 |
 | 2 | `memory/memory.py`, `memory/prompt_assembly.py` | 13 |
 | 3 | `orchestration/task_graph.py` | 13 |
 | 4 | `protocol/guardian.py` + `playbooks/` | 9 |
-| 5 | `observability/guardrails.py` | 14 |
-| 6 | `observability/dashboard.py`, `observability/review.py` | 14 |
+| 5 | `observability/guardrails.py` | 27 |
+| 6 | `observability/dashboard.py`, `observability/review.py` | 18 |
 | 7 | `deploy/` (launcher, BRA.Y.AI entry, systemd unit) | — (smoke: serve → `/healthz` → telemetry) |
 | 8 | `instance/` (snapshot.py, bootstrap.ps1) | 34 (and smoke: snapshot → wipe → restore → handoff) |
 

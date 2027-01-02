@@ -125,6 +125,30 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(
                     gateway.route({**request, "risk_flags": odd}, self.policy)["tier"], tier)
 
+    def test_a_project_name_in_another_case_keeps_its_rules(self):
+        for project in ("CompanionBot", " companionbot\n", "COMPANIONBOT"):
+            with self.subTest(project=project):
+                decision = gateway.route({"project": project, "task_type": "strategy"}, self.policy)
+                self.assertEqual(decision["features"]["project"], "companionbot")
+                self.assertEqual((decision["tier"], decision["alerts"]),
+                                 ("opus", ["escalation_only:top_tier_not_allowed,used_opus"]))
+        seed = json.loads((Path(gateway.HERE).parent / "memory" / "policy_seed.json").read_text())
+        for name in (*self.policy["project_overrides"],
+                     *seed["policies"]["budgets"]["per_project_daily_token_ceiling"]):
+            self.assertEqual(name, name.strip().lower())  # or no request would find it
+
+    def test_a_project_no_table_lists_is_reported(self):
+        for project, alerts in (("companion_bot", ["unknown_project:'companion_bot'"]),
+                                ("consulting", []), (None, []), ("", []), ("  ", [])):
+            with self.subTest(project=project), mock.patch("sys.stderr", new=io.StringIO()) as log:
+                decision = gateway.route({"project": project, "task_type": "chat"}, self.policy)
+                self.assertEqual((decision["tier"], decision["alerts"]), ("haiku", alerts))
+                self.assertEqual(log.getvalue().count("no table lists the project"), len(alerts))
+
+    def test_a_project_with_only_a_ceiling_is_not_unknown(self):
+        policy = {**self.policy, "project_overrides": {}}
+        self.assertEqual(gateway.route({"project": "consulting", "task_type": "chat"}, policy)["alerts"], [])
+
     def test_unmatched_task_type_hits_default_rule(self):
         decision = gateway.route({"task_type": "something_novel"}, self.policy)
         self.assertEqual(decision["tier"], "sonnet")
@@ -237,7 +261,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(rec["record"], "model_call")
         self.assertEqual(rec["tier"], "haiku")
         self.assertEqual(rec["outcome"], "ok")
-        self.assertEqual(rec["tokens"], {"in": 0, "out": 0, "cached": 0})
+        self.assertEqual(rec["tokens"], {"in": 0, "out": 0, "cached": 0, "cache_written": 0})
 
     def test_a_flag_in_an_escalation_only_project_is_logged_as_an_escalation(self):
         for flags in (["output_is_security_critical"], []):

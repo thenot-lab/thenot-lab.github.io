@@ -22,7 +22,8 @@ Set via the launcher / unit — never committed (`.gitignore` guards `.env`):
 | `ANTHROPIC_API_KEY` | Messages API auth (only needed for `/complete`) | — |
 | `ELI_GATEWAY_TOKEN` | callers of `/complete` must send it; unset means `/complete` is off | — |
 | `ELI_MODEL_TREE` | routing policy JSON | `../routing/model_tree.json` |
-| `ELI_TELEMETRY` | JSONL log of record (dashboard + review read this) | `./telemetry.jsonl` |
+| `ELI_POLICY_SEED` | daily token ceilings, content filter | `../memory/policy_seed.json` |
+| `ELI_TELEMETRY` | JSONL log of record (dashboard + review read this, and the daily ceiling is counted from it). A full path; move or rotate it only at 00:00 UTC | `./telemetry.jsonl` |
 
 ## A. Home box — register with BRA.Y.AI
 

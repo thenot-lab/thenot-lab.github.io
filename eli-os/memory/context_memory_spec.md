@@ -56,6 +56,7 @@ users:
   admin:
     role: owner
     permissions: [all_tools, irreversible_actions_with_gate]
+    preauthorized_actions: []   # exact actions that skip the pause, e.g. deploy_hook:trigger
     tone: direct
     risk_threshold: high        # tolerates the model acting without asking on reversible work
 policies:
@@ -70,13 +71,22 @@ policies:
       companionbot: 500_000
       site_devtools: 250_000
   top_tier_share_target: 0.10
+  content_denylist: []          # patterns refused in what goes to a model and what comes back
 ```
+
+Project names are in lower case here; a request's is made so. A ceiling is a number, 0 or
+more.
+
+`deploy_hook` and `deploy_hook:trigger` are two different entries in
+`preauthorized_actions`: neither covers the other. The gate sees only the name, not
+what the action is aimed at.
 
 These conditions come first in routing: a request that carries one in `risk_flags`
 goes to the top tier regardless of task size, before any project rule is looked at.
 The gateway takes the names from `routing/model_tree.json`, where `risk_flag_aliases`
 maps the two it spells differently; a gateway test fails if a name here has no match
-there. A budget breach can force batch/deferral.
+there. A project that has reached its daily token ceiling (UTC day) is refused by the
+gateway until the next day; nothing is moved to batch for it.
 
 ## Escalation handoff (why the stores matter)
 

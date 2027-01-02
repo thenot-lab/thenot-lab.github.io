@@ -52,7 +52,7 @@ a product behavior (Eli Guardian, consulting) and how Eli OS protects itself.
 
 | Module | Phase | What it does |
 |--------|-------|--------------|
-| `gateway/gateway.py` | 1 | classifier + router (loads `routing/model_tree.json`) + Messages API call + telemetry |
+| `gateway/gateway.py` | 1 | classifier + router (loads `routing/model_tree.json`) + input and budget checks + Messages API call + telemetry |
 | `memory/memory.py` | 2 | short-term (SQLite), long-term vector, policy stores; escalation handoff |
 | `memory/prompt_assembly.py` | 2 | brain-stack stable-prefix assembly + cache key |
 | `orchestration/task_graph.py` | 3 | DAG engine (skip semantics, safe retry, concurrency) |
@@ -80,7 +80,7 @@ the stack: `python3 demo.py`.
    capability, which does not transfer, and not billing, which always follows
    the model that actually runs.
 3. **Real cost levers only.** Tier-fit routing, prompt caching (stable prefix),
-   and the Batch API (async discount). Nothing here assumes re-tiered billing.
+   and the Batch API (async discount; not built yet). Nothing here assumes re-tiered billing.
 4. **Home-executable.** Every component must run single-admin on a home server
    or small VPS with zero/low-dependency tooling — the Dominion ethos.
 

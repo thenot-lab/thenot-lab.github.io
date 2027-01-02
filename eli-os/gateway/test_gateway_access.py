@@ -23,7 +23,7 @@ TOKEN = "test-token"
 KEY = "FAKE-KEY-0001"
 
 
-class AccessTests(unittest.TestCase):
+class AccessTestCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -55,6 +55,8 @@ class AccessTests(unittest.TestCase):
             r = conn.getresponse()
             return r.status, r.read().decode()
 
+
+class AccessTests(AccessTestCase):
     def test_complete_needs_the_token(self):
         for sent in (None, "", TOKEN, "Bearer", "Bearer ", "Bearer wrong", f"Bearer {TOKEN}x", f"Basic {TOKEN}"):
             with self.subTest(sent=sent):
@@ -150,6 +152,70 @@ class AccessTests(unittest.TestCase):
         self.stderr = mock.Mock(write=mock.Mock(side_effect=OSError("full")))
         self.assertIn("details", self.failing(gateway.urllib.error.URLError(f"no route {KEY}")))
         self.assertIn('"failed"', self.log.read_text())
+
+
+class OddInputTests(AccessTestCase):
+    """Whatever comes in, the caller gets an answer and not a dropped connection."""
+
+    def post(self, path="/complete", **request):
+        status, text = self.ask(path, body=json.dumps(request), Authorization=f"Bearer {TOKEN}")
+        return status, json.loads(text)
+
+    def test_an_odd_answer_is_returned_all_the_same(self):
+        ok = {"type": "text", "text": "ok"}
+        for answer, text in (*(({"content": odd}, "") for odd in (None, "PAID", 7, {"PAID": 1}, ["PAID"])),
+                             ({"content": [{"type": "text", "text": None}, {"type": "text"}, None, ok]}, "ok"),
+                             ({"stop_reason": "refusal", "stop_details": "x"}, "[refused: category=None]"),
+                             ([ok], ""), ("PAID", ""), (None, "")):
+            with self.subTest(answer=answer):
+                self.urlopen.side_effect = lambda *a, **k: contextlib.closing(io.BytesIO(json.dumps(answer).encode()))
+                status, got = self.post(task_type="chat", prompt="hi")
+                self.assertEqual((status, got["response"], got["text"]), (200, answer, text))
+
+    def test_a_prompt_of_blocks_is_classified_by_its_text(self):
+        image = {"type": "image", "source": {"type": "base64", "data": "strategy"}}
+        for prompt, task_type in (([image, {"type": "text", "text": "Our ARCHITECTURE"}], "architecture_decision"),
+                                  ([image], "chat"), ([{"type": "text", "text": "x" * 500}], "doc_operation"),
+                                  (7, "chat"), (["x", None], "chat")):
+            with self.subTest(prompt=prompt):
+                for path in ("/route", "/complete"):
+                    status, got = self.post(path, prompt=prompt, dry_run=True)
+                    self.assertEqual((status, got.get("decision", got)["features"]["task_type"]), (200, task_type))
+
+    def test_signals_that_cannot_be_read_fire_nothing(self):
+        for signals, fired in (("escalate", []), ([1], []), (7, []), ({"confidence": "low", "iterations": None}, []),
+                               ({"confidence": "low", "iterations": 3}, ["iterations_without_convergence"])):
+            with self.subTest(signals=signals):
+                status, got = self.post("/route", task_type="chat", signals=signals)
+                self.assertEqual((status, got.get("escalation_triggers")), (200, fired))
+
+    def test_a_log_line_that_is_no_record_is_skipped(self):
+        self.log.write_bytes(b'[]\n7\nnull\n"x"\n\xff\n{"record":"model_call","tier":"top"}\n')
+        status, text = self.ask("/healthz", "GET")
+        self.assertEqual((status, json.loads(text)["top_tier_share"]), (200, 1))
+        self.assertEqual(self.post("/route", task_type="strategy")[0], 200)
+
+    def test_a_request_we_cannot_use_is_refused_in_plain_words(self):
+        for body, why in (("[]", "a JSON object"), ("null", "a JSON object"), ('"x"', "a JSON object"),
+                          ('{"project": 7}', "project must be text"), ('{"project": ["x"]}', "project must be text"),
+                          ('{"task_type": ["x"]}', "task_type must be text"), ("{", "invalid JSON"),
+                          ('{"request_id": [[1]]}', "request_id must be"),
+                          (b"\xff", "invalid JSON")):
+            for path in ("/route", "/complete"):
+                with self.subTest(body=body, path=path):
+                    status, text = self.ask(path, body=body, Authorization=f"Bearer {TOKEN}")
+                    self.assertEqual(status, 400)
+                    self.assertIn(why, json.loads(text)["error"])
+        self.urlopen.assert_not_called()
+
+    def test_anything_unexpected_is_a_500_with_the_details_on_stderr(self):
+        for path, broken in (("/route", "route"), ("/complete", "complete")):
+            with mock.patch.object(gateway, broken, side_effect=KeyError(f"odd {KEY}")):
+                status, got = self.post(path, task_type="chat")
+            self.assertEqual((status, got), (500, {"error": "the gateway could not handle this request; "
+                                                            "its own log has the details"}))
+            self.assertIn(f"'{path}' failed: KeyError", self.stderr.getvalue())
+        self.assertNotIn(KEY, self.stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -33,8 +33,9 @@ Stateless service; horizontally scalable but sized for one box.
   hit, conflicting outputs — escalate to the top tier with the *full trace +
   context* (see `memory/context_memory_spec.md`). The top tier may override or
   refine and push back a recommended approach; the router records the verdict.
-- **Budget guards.** Per-day and per-project token ceilings; top-tier share
-  target ≤10% of requests (alert when trending above).
+- **Budget guards.** A daily token ceiling per project, checked before each call; a
+  cap on `max_tokens` per tier; top-tier share target ≤10% of requests (alert when
+  trending above). There is no ceiling for all projects together.
 
 ## 3. Tooling & integrations layer
 
@@ -86,7 +87,8 @@ Specified in `observability/telemetry_spec.md`.
   cached), latency, cost, confidence. Escalations tagged and auditable.
 - **Guardrails** — content filters, role-based access, the irreversible-action
   gate, prompt-injection screening on tool/connector output (Eli Protocol
-  applied to Eli OS itself).
+  applied to Eli OS itself). The gateway runs the filter and the screen around every
+  call; the program that holds the tools calls the gate.
 - **Feedback loop** — user ratings, corrections, "this went wrong" signals;
   a periodic top-tier review of patterns proposes routing/prompt updates as
   PRs against this directory.

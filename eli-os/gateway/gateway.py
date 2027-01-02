@@ -21,14 +21,19 @@ Request JSON shape (the variable suffix; see brain-stack/prompts/prompt_reasoner
       "risk_flags": [],                     # optional; a known flag forces the top tier
       "interactive": true,                  # optional; batch guard signal
       "system": "...", "prompt": "...",     # the actual content
-      "max_tokens": 16000,                  # optional
+      "max_tokens": 16000,                  # optional; cut to the tier's max_tokens_cap
+      "signals": {"confidence": 0.4},       # optional; escalation signals, see check_escalation
       "dry_run": true                       # optional; skip the API call
     }
 
 Env: ANTHROPIC_API_KEY (required for live calls; dry_run works without),
      ELI_GATEWAY_TOKEN (required by HTTP /complete: callers send it as a Bearer token),
-     ELI_TELEMETRY (JSONL path, default ./telemetry.jsonl),
-     ELI_MODEL_TREE (policy path, default ../routing/model_tree.json).
+     ELI_TELEMETRY (JSONL path, default ./telemetry.jsonl; make it a full path),
+     ELI_MODEL_TREE (policy path, default ../routing/model_tree.json),
+     ELI_POLICY_SEED (budgets and content filter, default ../memory/policy_seed.json).
+
+complete() checks the input with observability/guardrails.py and the project's daily
+token ceiling before it spends anything, and checks the answer before handing it over.
 """
 
 import hmac
@@ -41,6 +46,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +61,7 @@ DEFAULT_MAX_TOKENS = 16000
 RETRYABLE = {429, 500, 529}
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "observability"))  # for _guardrails()
 POLICY_PATH = Path(os.environ.get("ELI_MODEL_TREE", HERE.parent / "routing" / "model_tree.json"))
 TELEMETRY_PATH = Path(os.environ.get("ELI_TELEMETRY", "telemetry.jsonl"))
 MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on POST bodies
@@ -65,6 +72,13 @@ _TELEMETRY_LOCK = threading.Lock()
 # top_tier_share() is called on every top-tier route and every /healthz probe;
 # cache the scan keyed by (mtime, size) so unchanged files aren't re-read.
 _SHARE_CACHE = {}
+# Today's tokens per project, and how far into the log they were counted: see tokens_used_today().
+_USE_CACHE = {}
+# Tokens of calls the log couldn't take, by (UTC day, project): they count all the same.
+_UNLOGGED = Counter()
+# One Guardrails for the whole process: it remembers which requests it flagged.
+_GUARD = None
+_GUARD_LOCK = threading.Lock()
 
 # Crude content classifier: only consulted when the caller sends no task_type.
 # Explicit metadata always wins — this is a fallback, not the router.
@@ -81,8 +95,20 @@ def load_policy(path=POLICY_PATH):
         return json.load(f)
 
 
+def project_key(name):
+    """A project's name as our tables write it: lower case. Older log lines may differ."""
+    return name.strip().lower() if isinstance(name, str) else name
+
+
 def classify(request, policy):
     """Derive routing features. Explicit fields win; content heuristics fill gaps."""
+    if not isinstance(request, dict):
+        raise CallerError("the request must be a JSON object")
+    for field in ("project", "task_type"):
+        if not isinstance(request.get(field), (str, type(None))):
+            raise CallerError(f"{field} must be text")
+    if not isinstance(request.get("request_id"), (str, int, float, type(None))):
+        raise CallerError("request_id must be text or a number")
     flags = request.get("risk_flags") or []
     if isinstance(flags, dict):  # {"flag": true}: one that is false is not raised
         flags = [f for f, on in flags.items() if on]
@@ -96,15 +122,17 @@ def classify(request, policy):
         name = aliases.get(name, name)
         return name if name in known else str(flag)
 
-    features = {
-        "project": request.get("project"),
+    project, prompt = request.get("project"), request.get("prompt")
+    text = prompt if isinstance(prompt, str) else _block_text(prompt)
+    features = {  # project names are lower case in our tables
+        "project": project_key(project),
         "task_type": request.get("task_type"),
         "risk_flags": [flag_name(f) for f in flags],
         "interactive": request.get("interactive", True),
-        "input_length": len(request.get("prompt", "") or ""),
+        "input_length": len(text),
     }
     if not features["task_type"]:
-        text = (request.get("prompt") or "").lower()
+        text = text.lower()
         for keywords, task_type in KEYWORD_TASK_TYPES:
             if any(k in text for k in keywords):
                 features["task_type"] = task_type
@@ -122,6 +150,16 @@ def _resolve_override(value):
             "workflow": value.get("workflow")}
 
 
+def _listed(project, policy):
+    """Is the project in the routing tables or the policy store's ceilings?"""
+    if project in policy.get("project_overrides", {}):
+        return True
+    try:
+        return _guardrails().policy.daily_ceiling(project) is not None
+    except Exception:  # noqa: BLE001 — a policy store we can't read; complete() refuses and says why
+        return True
+
+
 def route(request, policy):
     """Apply routing/model_tree.json: risk flags, then project overrides, then rules top-down."""
     features = classify(request, policy)
@@ -135,6 +173,10 @@ def route(request, policy):
     }
 
     overrides = policy.get("project_overrides", {}).get(features["project"] or "", {})
+    if features["project"] and not _listed(features["project"], policy):
+        decision["alerts"].append(f"unknown_project:{features['project']!r}")
+        _log_private(decision, f"no table lists the project {features['project']!r}, so it has "
+                               "no daily ceiling and no escalation_only")
     resolved = None
     if features["task_type"] in overrides:
         resolved = _resolve_override(overrides[features["task_type"]])
@@ -154,13 +196,13 @@ def route(request, policy):
         if any(f in features["risk_flags"] for f in flags):
             decision.update(tier=rule["route"], escalation_trigger="policy",
                             route_reason=f"rule:risk_flags:{flags}")
-            return _finish(decision, tiers, features)
+            return _finish(decision, policy, request)
 
     # 2. Project overrides. escalation_only entries gate top-tier access; they are not routes.
     if resolved and resolved["tier"] in tiers:
         decision.update(tier=resolved["tier"],
                         route_reason=f"project_override:{features['project']}/{features['task_type']}")
-        return _finish(decision, tiers, features)
+        return _finish(decision, policy, request)
 
     # 3. The other rules, top-down; first match wins.
     for rule in policy["rules"]:
@@ -174,17 +216,29 @@ def route(request, policy):
                 if req_files is not None and request.get("requires_files", False) != req_files:
                     continue
                 decision.update(tier=rule["route"], route_reason=f"rule:task_type:{features['task_type']}")
-                return _finish(decision, tiers, features)
+                return _finish(decision, policy, request)
             continue
         decision.update(tier=rule["route"], route_reason="rule:default")
-        return _finish(decision, tiers, features)
+        return _finish(decision, policy, request)
 
     decision.update(tier="sonnet", route_reason="fallback:hardcoded_default")
-    return _finish(decision, tiers, features)
+    return _finish(decision, policy, request)
 
 
-def _finish(decision, tiers, features):
-    decision["model"] = tiers[decision["tier"]]["model"]
+def _finish(decision, policy, request):
+    features = decision["features"]
+    overrides = policy.get("project_overrides", {}).get(features["project"] or "", {})
+    if (decision["tier"] == "top" and overrides.get("top_tier_access") == "escalation_only"
+            and "escalation_trigger" not in decision):
+        fired = check_escalation(request.get("signals"), policy)
+        if fired:
+            decision["escalation_trigger"] = fired[0]
+        else:  # one tier down: the tier that escalation starts from (escalation.from_opus_to_top)
+            decision.update(tier="opus", route_reason=f"escalation_only:{decision['route_reason']}")
+            decision["alerts"].append("escalation_only:top_tier_not_allowed,used_opus")
+    tier = policy["tiers"][decision["tier"]]
+    decision["model"] = tier["model"]
+    decision["max_tokens_cap"] = tier.get("max_tokens_cap", DEFAULT_MAX_TOKENS)
     if decision["tier"] == "top":
         share = top_tier_share()
         if share is not None and share > 0.15:
@@ -198,14 +252,16 @@ def check_escalation(signals, policy):
     """Opus→top escalation triggers per routing/model_tree.json#escalation.
 
     signals: {confidence?, iterations?, conflicting_runs?, constraint_conflict?}
-    Returns the list of canonical trigger names that fired.
+    Returns the list of canonical trigger names that fired. Signals we can't read fire none.
     """
     fired = []
-    if signals.get("confidence") is not None and signals["confidence"] < 0.6:
+    signals = signals if isinstance(signals, dict) else {}
+    numbers = {k: v for k, v in signals.items() if isinstance(v, (int, float))}
+    if numbers.get("confidence", 1) < 0.6:
         fired.append("self_reported_confidence")
-    if signals.get("iterations", 0) >= 3:
+    if numbers.get("iterations", 0) >= 3:
         fired.append("iterations_without_convergence")
-    if signals.get("conflicting_runs", 0) >= 2:
+    if numbers.get("conflicting_runs", 0) >= 2:
         fired.append("conflicting_outputs_across_runs")
     if signals.get("constraint_conflict"):
         fired.append("constraint_conflict_detected")
@@ -214,9 +270,13 @@ def check_escalation(signals, policy):
 
 def build_payload(decision, request):
     """Assemble the Messages API body with per-tier thinking/effort config."""
+    asked, cap = int(request.get("max_tokens") or 0), decision["max_tokens_cap"]
+    if asked > cap:
+        decision["alerts"].append(f"max_tokens_cut:{asked}->{cap},to_allow_more_raise_max_tokens_cap"
+                                  f"_of_{decision['tier']}_in_model_tree.json")
     payload = {
         "model": decision["model"],
-        "max_tokens": request.get("max_tokens", DEFAULT_MAX_TOKENS),
+        "max_tokens": min(asked or DEFAULT_MAX_TOKENS, cap),
         "messages": [{"role": "user", "content": request.get("prompt", "")}],
     }
     if request.get("system"):
@@ -291,15 +351,22 @@ def _retry_after(header, attempt):
         return backoff
 
 
+def _block_text(content):
+    """The text in a list of content blocks. Whatever isn't a text block is skipped."""
+    return "".join(b["text"] for b in (content if isinstance(content, list) else [])
+                   if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+
+
 def extract_text(response):
-    """Read the answer defensively: check stop_reason before content."""
-    if response.get("dry_run"):
+    """Read the answer defensively: check stop_reason before content. None for an error."""
+    if not isinstance(response, dict):
         return ""
+    if "error" in response:
+        return None
     if response.get("stop_reason") == "refusal":
-        details = response.get("stop_details") or {}
-        return f"[refused: category={details.get('category')}]"
-    return "".join(b.get("text", "") for b in response.get("content", [])
-                   if b.get("type") == "text")
+        details = response.get("stop_details")
+        return f"[refused: category={details.get('category') if isinstance(details, dict) else None}]"
+    return _block_text(response.get("content"))
 
 
 def write_telemetry(record, path=None):
@@ -308,14 +375,25 @@ def write_telemetry(record, path=None):
     line = json.dumps(record, separators=(",", ":")) + "\n"
     # Lock + a single write() keeps concurrent appends from interleaving.
     with _TELEMETRY_LOCK:
-        with open(path, "a") as f:
-            f.write(line)
+        with open(path, "ab+") as f:
+            if f.tell():  # a full disk can cut a line short: don't write onto the end of it
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    line = "\n" + line
+            f.write(line.encode())
+
+
+def _count(usage, name):
+    """One token count from the API's usage; 0 if it is missing or isn't a count."""
+    n = usage.get(name) if isinstance(usage, dict) else None
+    return n if type(n) is int and n > 0 else 0
 
 
 def model_call_record(decision, request, response, latency_ms, outcome="ok",
-                      escalation_trigger=None):
+                      escalation_trigger=None, guardrail_flags=("not_checked",)):
     """One record per model call — observability/telemetry_spec.md schema."""
-    usage = response.get("usage", {}) if isinstance(response, dict) else {}
+    usage = response.get("usage") if isinstance(response, dict) else None
+    cached = _count(usage, "cache_read_input_tokens")
     return {
         "ts": datetime.now(timezone.utc).isoformat(),
         "record": "model_call",
@@ -330,16 +408,19 @@ def model_call_record(decision, request, response, latency_ms, outcome="ok",
         "escalated": escalation_trigger is not None,
         "escalation_trigger": escalation_trigger,
         "tools_used": [],
-        "tokens": {"in": usage.get("input_tokens", 0),
-                   "out": usage.get("output_tokens", 0),
-                   "cached": usage.get("cache_read_input_tokens", 0)},
-        "cache_hit": usage.get("cache_read_input_tokens", 0) > 0,
-        "batch": decision["batch"],
+        # The API's input_tokens leaves out the input it wrote to or read from the cache.
+        "tokens": {"in": _count(usage, "input_tokens"),
+                   "out": _count(usage, "output_tokens"),
+                   "cached": cached,
+                   "cache_written": _count(usage, "cache_creation_input_tokens")},
+        "cache_hit": cached > 0,
+        "batch": False,  # how it was sent: call_model() has no Batch API path yet
+        "batch_requested": decision["batch"],
         "latency_ms": latency_ms,
         # null until later phases compute them (spec: telemetry_spec.md).
         "cost_usd": None,
         "confidence": None,
-        "guardrail_flags": ["none"],
+        "guardrail_flags": list(guardrail_flags),
         "outcome": outcome,
     }
 
@@ -370,28 +451,69 @@ def top_tier_share(path=None):
     """
     path = Path(path or TELEMETRY_PATH)
     try:
-        stat = path.stat()
-    except FileNotFoundError:
+        f = open(path, "rb")
+    except OSError:  # only an alert hangs on this, so a log that can't be read stops no work here
         return None
-    key = str(path)
-    cached = _SHARE_CACHE.get(key)
-    signature = (stat.st_mtime_ns, stat.st_size)
-    if cached and cached[0] == signature:
-        return cached[1]
-    total = top = 0
-    with open(path) as f:
+    with f:
+        stat = os.fstat(f.fileno())
+        key = str(path)
+        cached = _SHARE_CACHE.get(key)
+        signature = (stat.st_mtime_ns, stat.st_size)
+        if cached and cached[0] == signature:
+            return cached[1]
+        total = top = 0
         for line in f:
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
+            except ValueError:
                 continue
-            if rec.get("record") != "model_call":
+            if not isinstance(rec, dict) or rec.get("record") != "model_call":
                 continue
             total += 1
             top += rec.get("tier") == "top"
     share = (top / total) if total else None
     _SHARE_CACHE[key] = (signature, share)
     return share
+
+
+def call_tokens(rec):
+    """Tokens one model_call record counts toward a daily ceiling: all input, cached or not, and output."""
+    tokens = rec.get("tokens") or {}
+    return sum(tokens.get(kind) or 0 for kind in ("in", "out", "cached", "cache_written"))
+
+
+def tokens_used_today(project, path=None):
+    """Tokens the log shows for the project since 00:00 UTC. OSError if it can't be read.
+
+    The first call of a day or a process reads the whole log, every later one only what was
+    added. A log that was replaced or cut is counted afresh.
+    """
+    path = Path(path or TELEMETRY_PATH)
+    day = datetime.now(timezone.utc).date().isoformat()
+    with _TELEMETRY_LOCK:
+        try:
+            log = open(path, "rb")
+        except FileNotFoundError:
+            return 0  # nothing logged yet
+        with log:
+            stat = os.fstat(log.fileno())
+            version = (day, stat.st_dev, stat.st_ino)
+            seen, offset, used = _USE_CACHE.get(str(path), (None, 0, None))
+            if seen != version or stat.st_size < offset:
+                offset, used = 0, Counter()
+            log.seek(offset)
+            for line in log:
+                if not line.endswith(b"\n"):
+                    break  # another program is still writing it
+                offset += len(line)
+                try:
+                    rec = json.loads(line)
+                    if rec["record"] == "model_call" and rec["ts"][:10] == day:
+                        used[project_key(rec["project"])] += call_tokens(rec)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue  # a broken line, or one that isn't a record
+            _USE_CACHE[str(path)] = (version, offset, used)
+    return used[project_key(project)]
 
 
 def _log_private(decision, text):
@@ -412,15 +534,113 @@ def _log_private(decision, text):
         pass  # a full log must not lose the answer or its telemetry
 
 
-def complete(request, policy):
-    """Route → call model → write telemetry. Returns (decision, response).
+def _log_gate(record):
+    """Write a gate record for anything but a clean content check; that is the call's "none" flag."""
+    if record["kind"] in ("content_filter", "injection_screen") and record["decision"] in ("clean", "allowed"):
+        return
+    try:
+        write_telemetry(record)
+    except Exception as e:  # noqa: BLE001 — the decision stands, logged or not
+        _log_private(record, f"{record['kind']} {record['decision']}, but the log can't be written: {str(e)!r}")
 
-    Always represents an intended model call, so it always writes one
-    `model_call` record (a dry_run stands in for a real call and still logs).
+
+def _guardrails():
+    """The process's one Guardrails. Loaded on first use, because that module imports this one."""
+    global _GUARD
+    with _GUARD_LOCK:
+        if _GUARD is None:
+            import guardrails
+            _GUARD = guardrails.Guardrails(sink=_log_gate)
+        return _GUARD
+
+
+def _texts(value):
+    """Every string in a prompt or an answer, which may be text or a list of blocks."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = value.values()
+    return [t for v in value for t in _texts(v)] if hasattr(value, "__iter__") else []
+
+
+def _check(decision, where, *content):
+    """Run the content filter and the injection screen. Returns the call's guardrail_flags."""
+    request_id = decision["request_id"]
+    flags = []
+    try:
+        # Blocks are also read joined, as extract_text() joins them for the caller.
+        text = "\n".join(_texts(content) + [_block_text(c) for c in content])
+        guard = _guardrails()
+        if not guard.content_filter(request_id, text)["allowed"]:
+            flags.append("content_filter")
+        if not guard.screen_tool_output(request_id, text, source=where)["clean"]:
+            flags.append("injection_suspected")
+            decision["alerts"].append(f"injection_suspected:{where}")
+    except Exception as e:  # noqa: BLE001 — whatever broke, the check did not run
+        _log_private(decision, f"the guardrails could not check the {where}: {type(e).__name__} {str(e)!r}")
+        decision["alerts"].append(f"guardrails_not_run:{where}")
+        flags.append("not_checked")  # what was found before it broke still counts
+    return flags
+
+
+def _over_ceiling(decision):
+    """Why this project may not spend more today, or None if it may."""
+    project = decision["features"]["project"]
+    if not project:
+        return None
+    try:
+        ceiling = _guardrails().policy.daily_ceiling(project)
+        if ceiling is None:
+            return None
+        used = (tokens_used_today(project)
+                + _UNLOGGED[datetime.now(timezone.utc).date().isoformat(), project])
+    except ValueError as e:
+        _log_private(decision, str(e))
+        why = ("its daily token ceiling can't be read from the policy store; "
+               "the gateway's own log has the details")
+    except OSError as e:
+        _log_private(decision, f"the telemetry log can't be read: {type(e).__name__} {str(e)!r}")
+        why = ("its daily token ceiling can't be checked, because the telemetry log "
+               "can't be read; the gateway's own log has the details")
+    else:
+        if used < ceiling:
+            return None
+        why = (f"it has used {used} tokens today and its daily ceiling is {ceiling}; "
+               f"the count starts again at 00:00 UTC")
+    return f"nothing was sent for project {project!r}: {why}"
+
+
+def _refuse(decision, kind, why):
+    """Log a request that is not sent, and answer it."""
+    _log_gate(gate_record(decision["request_id"], "gateway", kind,
+                          f"model_call:{decision['features']['project']}", "denied"))
+    return decision, {"error": why}
+
+
+def complete(request, policy):
+    """Route → check → call model → check → write telemetry. Returns (decision, response).
+
+    Writes one `model_call` record for every call it makes or tries (a dry_run stands
+    in for a real call and still logs). A request the checks refuse is never sent: it
+    gets a `gate` record instead, and {"error": ...} as its response.
     Route-only callers use `route()` directly and write nothing, so
     exploration traffic doesn't pollute top_tier_share / budget metrics.
     """
     decision = route(request, policy)
+    flags = _check(decision, "input", request.get("system"), request.get("prompt"))
+    if "not_checked" in flags:
+        return _refuse(decision, "guardrails_not_run", "the guardrails could not run, so nothing was "
+                                                       "sent; the gateway's own log has the details")
+    if "content_filter" in flags:
+        return decision, {"error": "the content filter refused this input, so nothing was sent"}
+    over = None if request.get("dry_run") else _over_ceiling(decision)
+    if over:
+        return _refuse(decision, "budget_ceiling", over)
+    asked = request.get("max_tokens")  # 16000.0 is a whole number too
+    if asked is not None and (type(asked) not in (int, float) or asked < 1 or asked % 1):
+        return _refuse(decision, "max_tokens", "max_tokens must be a whole number above 0; nothing was sent")
+    if decision["batch"]:
+        decision["alerts"].append("budget_guard:batch_not_built,goes_as_a_full_price_call")
     start = time.monotonic()
     outcome = "ok"
     try:
@@ -433,8 +653,24 @@ def complete(request, policy):
             _log_private(decision, repr(e))
             response = {"error": "model call failed; the gateway's own log has the details"}
     latency_ms = int((time.monotonic() - start) * 1000)
-    write_telemetry(model_call_record(decision, request, response, latency_ms, outcome,
-                                      decision.get("escalation_trigger")))
+    record = model_call_record(decision, request, response, latency_ms, outcome,
+                               decision.get("escalation_trigger"))
+    if outcome == "ok" and not request.get("dry_run"):
+        found = _check(decision, "output",
+                       response.get("content") if isinstance(response, dict) else response)
+        if "content_filter" in found:
+            response = {"error": "the content filter withheld the answer; the call was made and paid for"}
+        flags += [f for f in found if f not in flags]
+        if not call_tokens(record):
+            _log_private(decision, "the API gave no token counts, so the daily ceiling can't count this call")
+    record["guardrail_flags"] = flags or ["none"]
+    try:
+        write_telemetry(record)
+    except Exception as e:  # noqa: BLE001 — whatever broke, the answer may be paid for
+        with _TELEMETRY_LOCK:
+            _UNLOGGED[record["ts"][:10], record["project"]] += call_tokens(record)
+        _log_private(decision, f"the call is not in the telemetry log ({call_tokens(record)} tokens): "
+                               f"{type(e).__name__} {str(e)!r}")
     return decision, response
 
 
@@ -502,21 +738,31 @@ class Handler(BaseHTTPRequestHandler):
         if self._refused(needs_token=self.path == "/complete"):
             return
         try:
+            self._reply(*self._answer(body))
+        except CallerError as e:
+            self._reply(400, {"error": str(e)})
+        except ConnectionError:
+            raise  # the caller hung up, so there is no one to answer
+        except Exception as e:  # noqa: BLE001 — whatever broke, the caller gets an answer
+            _log_private({"request_id": None}, f"{self.path[:80]!r} failed: {type(e).__name__} {str(e)!r}")
+            self._reply(500, {"error": "the gateway could not handle this request; "
+                                       "its own log has the details"})
+
+    def _answer(self, body):
+        """The status and the JSON for a POST that may go on."""
+        try:
             request = json.loads(body or b"{}")
-        except json.JSONDecodeError:
-            self._reply(400, {"error": "invalid JSON"})
-            return
+        except ValueError:
+            raise CallerError("invalid JSON") from None
         if self.path == "/route":
             decision = route(request, self.policy)  # route-only: no telemetry
             if request.get("signals"):
                 decision["escalation_triggers"] = check_escalation(request["signals"], self.policy)
-            self._reply(200, decision)
-        elif self.path == "/complete":
+            return 200, decision
+        if self.path == "/complete":
             decision, response = complete(request, self.policy)
-            self._reply(200, {"decision": decision, "response": response,
-                              "text": extract_text(response) if "error" not in response else None})
-        else:
-            self._reply(404, {"error": "unknown path"})
+            return 200, {"decision": decision, "response": response, "text": extract_text(response)}
+        return 404, {"error": "unknown path"}
 
     def log_message(self, fmt, *args):
         pass  # telemetry JSONL is the log of record
@@ -547,7 +793,7 @@ def main(argv):
         request = json.loads(argv[2])
         decision, response = complete(request, policy)
         print(json.dumps({"decision": decision, "response": response,
-                          "text": extract_text(response) if "error" not in response else None},
+                          "text": extract_text(response)},
                          indent=2))
     else:
         print(__doc__)

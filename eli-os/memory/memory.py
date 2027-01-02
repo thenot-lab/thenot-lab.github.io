@@ -8,7 +8,8 @@ Python), so the whole thing runs single-admin on a home box:
 - LongTermStore   : durable decisions/playbooks/findings, semantic search
                     over a pluggable embedding (default: deterministic hashing
                     embed, so it works offline; swap embed_fn for a real model).
-- PolicyStore     : users, force-top-tier rules, budgets (JSON seed in repo).
+- PolicyStore     : users, pre-authorized actions, force-top-tier rules, budgets,
+                    content denylist (JSON seed in repo).
 
 The database lives in the local runtime folder, where instance/snapshot.py backs it up:
 ELI_MEMORY_DB if set, else eli_memory.db in ELI_RUNTIME (default: %LOCALAPPDATA%/EliOS,
@@ -275,18 +276,39 @@ class PolicyStore:
     """Who gets what, and when the top tier is mandatory. JSON seed in repo."""
 
     def __init__(self, seed_path=None):
-        self.data = json.loads(Path(seed_path or DEFAULT_POLICY_SEED).read_text())
+        self.path = Path(seed_path or DEFAULT_POLICY_SEED)
+        self.data = json.loads(self.path.read_text())
 
     def user(self, name):
         return self.data.get("users", {}).get(name)
+
+    def preauthorized_actions(self, name):
+        """The irreversible actions this user may run without a pause, as `tool` or `tool:operation`."""
+        actions = (self.user(name) or {}).get("preauthorized_actions")
+        return actions if isinstance(actions, list) else []
+
+    def content_denylist(self):
+        """Patterns the content filter refuses, in what goes to a model and what comes back."""
+        return self.data.get("policies", {}).get("content_denylist", [])
 
     def top_tier_share_target(self):
         return self.data.get("policies", {}).get("top_tier_share_target")
 
     def daily_ceiling(self, project):
-        return (self.data.get("policies", {})
-                .get("budgets", {}).get("per_project_daily_token_ceiling", {})
-                .get(project))
+        """Tokens the project may use in a day, or None if it isn't listed. ValueError if
+        the budgets, or what is listed for the project, can't be read."""
+        table = self.data
+        for key in ("policies", "budgets", "per_project_daily_token_ceiling"):
+            table = table.get(key, {})
+            if not isinstance(table, dict):
+                raise ValueError(f"policy store: {key} is {table!r}, not a table")
+        if project not in table:
+            return None
+        ceiling = table[project]
+        if type(ceiling) not in (int, float) or not ceiling >= 0:
+            raise ValueError(f"policy store: the daily token ceiling of {project!r} is {ceiling!r}, "
+                             "not a number of tokens")
+        return ceiling
 
     def force_top_tier(self, task):
         """Does policy mandate top-tier review for this task, regardless of size?
