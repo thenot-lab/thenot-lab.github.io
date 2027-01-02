@@ -43,7 +43,7 @@ The design splits the instance into two halves:
 ├── telemetry\    telemetry-<log>-<host>-<ts>.jsonl  ← rotated telemetry copies
 ├── repo\         eli-<host>.bundle  ← git bundle: HEAD and every branch, one per machine
 ├── handoffs\     next_session_handoff_<date>_<time>_<host>.md  ← session handoffs (newest wins)
-├── sums\         <file>.sha256  ← size and SHA-256 of each copy and note
+├── sums\         <file>.sha256  ← size and SHA-256 of each copy, bundle and note
 ├── bootstrap.ps1                            ← sets up a new machine; copied with each snapshot
 └── instance.json                            ← manifest: ports, paths, versions
 ```
@@ -92,8 +92,11 @@ snapshot.py handoff    writes handoffs\next_session_handoff_<date>_<time>_<host>
   - *no fingerprint here*, as on a new machine, or one that can't be read: it says "not
     checked" and goes on. Compare the SHA-256 it shows with the one in the file of that
     name on the machine that made the bundle.
-  - *damaged*, as when it was cut short: a bundle ends in a checksum of its own, so `restore` sees
-    that on any machine. It names the next good one and exits 1, after restoring the databases.
+  - *damaged*, as when it was cut short: `restore` names the next good one and exits 1, after
+    restoring the databases. It compares the size and SHA-256 in `sums\`. A bundle from an older
+    `snapshot.py` has none there, but it ends in a checksum of its own, which covers all of it but
+    the list of branches. An older `snapshot.py` that saves over a newer one's bundle leaves the
+    wrong sum beside it, so update every copy of it on a machine.
   - While a new bundle takes the place of the old one the file holds both fingerprints, so that
     one of them fits whenever it is stopped.
   - *changed*: the bundle isn't used, and the next one is tried. `restore` exits 1. If the machine

@@ -218,7 +218,7 @@ class CutFiles(unittest.TestCase):
         for day in range(1, 9):
             self.fill("a", 1)
             self.snapshot("a", day)
-        made = {p.name for d in ("state", "telemetry") for p in (self.core / d).iterdir()}
+        made = {p.name for d in ("state", "telemetry", "repo") for p in (self.core / d).iterdir()}
         self.assertEqual({p.stem for p in (self.core / "sums").iterdir()}, made)
 
     def test_only_old_leftovers_of_runs_that_were_killed_are_removed(self):
@@ -411,7 +411,15 @@ class CutFiles(unittest.TestCase):
             code, out, _ = self.tool("a", "status")
             self.assertEqual(code, 1)
             self.assertIn(name, " ".join(json.loads(out)["damaged"]))
+        for at in (20, good.index(b" refs/heads/") + 13):  # git's own checksum doesn't cover the list of branches
+            bundle.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1:])
+            for where in "a", "new machine list":
+                code, out, _ = self.tool(where, "restore")
+                self.assertEqual((code, "its content isn't what was saved" in out), (1, True), at)
+                code, out, _ = self.tool(where, "status")
+                self.assertEqual((code, len(json.loads(out)["damaged"])), (1, 1), at)
         bundle.write_bytes(good)
+        self.assertEqual(json.loads(self.tool("a", "status")[1])["not_checked"], [])
         (self.core / "repo" / "eli-older.bundle").write_bytes(good[:-1])
         os.utime(self.core / "repo" / "eli-older.bundle", (1, 1))
         self.assertEqual(self.tool("b", "restore")[0], 0)  # only the one that would be used counts
@@ -419,11 +427,35 @@ class CutFiles(unittest.TestCase):
         (self.core / "repo" / "eli-older.bundle").write_bytes(good)
         os.utime(self.core / "repo" / "eli-older.bundle", (1, 1))
         self.assertIn("The next good one: eli-older.bundle", self.tool("b", "restore")[1])
+        mark = self.runtime("b") / "eli-older.bundle.sha256"  # one that the setup script would refuse is no good one
+        mark.write_text("0" * 64)
+        self.assertIn("The next good one: none", self.tool("b", "restore")[1])
         for file in (self.core / "repo").glob("*.bundle"):
             file.unlink()
         code, out, _ = self.tool("b", "restore")
         self.assertEqual((code, json.loads(out)["bundle"]), (1, "there is none"))
         self.assertIn(f"{name}: the last complete snapshot made this bundle, and it isn't here", out)
+        self.assertEqual(self.tool("b", "status")[0], 1)
+
+    def test_bundles_that_cannot_be_listed_or_go_away_stop_no_database(self):
+        self.fill("a", 3)
+        name = self.snapshot("a", 1)["bundle"]
+        for what, before in (("no list", "def no(*a): raise PermissionError(13, 'no')\nsnapshot.bundles = no\n"),
+                             ("gone", "real = snapshot.bundles\ndef gone(*a):\n"
+                                      "    found = real(*a)\n    [p.unlink(missing_ok=True) for p in found]\n    return found\nsnapshot.bundles = gone\n")):
+            code, out, err = self.tool(what, "restore", before=before)
+            self.assertEqual((code, len(self.rows(what))), (1, 3), err)
+            self.assertNotIn("Traceback", err + self.tool(what, "status", before=before)[2])
+
+    def test_a_bundle_that_is_put_aside_keeps_its_sum(self):
+        self.fill("a", 1)
+        name = self.snapshot("a", 1)["bundle"]
+        self.repo = self.root / "another"  # without the commits that the bundle has
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", "other"], check=True, env=self.env)
+        self.snapshot("a", 2)
+        found = json.loads(self.tool("a", "status")[1])
+        self.assertEqual((len(found["repo_bundle"]), found["damaged"], found["not_checked"]), (2, [], []), name)
 
     def test_every_kind_of_whole_bundle_passes(self):
         def git(*args):
@@ -450,7 +482,7 @@ class CutFiles(unittest.TestCase):
         self.fill("a", 1)
         self.snapshot("a", 1)
         runtime = self.runtime("a")
-        for step in range(1, 5):  # each rename of the bundle's part: both fingerprints, the bundle, the new one
+        for step in range(1, 6):  # each rename of the bundle's part: both fingerprints, the bundle, its sum, the new one
             subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", str(step)],
                            check=True, env=self.env)
             done, real = [], snapshot.atomic_publish
@@ -467,7 +499,8 @@ class CutFiles(unittest.TestCase):
                 except KeyboardInterrupt:
                     pass
             self.assertIn("checked: it fits", snapshot.check_bundle(self.core, runtime)[0], done)
-        self.assertEqual(len(done), 3)
+            self.assertEqual(snapshot.status(self.core, runtime)["damaged"], [], done)
+        self.assertEqual(len(done), 4)
         bundle, = (self.core / "repo").glob("*.bundle")
         bundle.write_bytes(bundle.read_bytes() + b"x")  # someone else's change is still seen, and not blessed
         self.assertIn("DAMAGED", snapshot.check_bundle(self.core, runtime)[0])

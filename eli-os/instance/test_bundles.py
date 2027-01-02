@@ -51,8 +51,8 @@ class Setup:
             SimpleNamespace(Name=p.name, BaseName=p.stem, FullName=str(p)) for p in s.bundles()]),
         "try { $Hash =": lambda s: s.v.update(Hash=s.hash(s.v["Bundle"])),
         "try { $Made =": lambda s: s.v.update(Made=snapshot.fingerprints(Path(s.v["Mark"]))),
-        "$Heads =": lambda s: s.v.update(Heads=subprocess.run(
-            ["git", "bundle", "list-heads", s.v["Bundle"]], env=s.env, capture_output=True, text=True).stdout.splitlines()),
+        "$Heads = @(git bundle": lambda s: s.git("git bundle list-heads $Bundle", into="Heads"),
+        "$Heads = @(git -C": lambda s: s.git("git -C $RepoDir bundle unbundle $Bundle", into="Heads"),
         "$Rest =": lambda s: s.v.update(Rest=", ".join(f.Name for f in s.v["Found"] if f.Name != s.v["Used"])),
     }
 
@@ -124,9 +124,11 @@ class Setup:
     def filled(self, folder):
         return os.listdir(folder)
 
-    def git(self, line):
+    def git(self, line, into=None):
         r = subprocess.run([self.fill(w) for w in shlex.split(line)], env=self.env, capture_output=True, text=True)
         self.v["LASTEXITCODE"] = r.returncode
+        if into:
+            self.v[into] = r.stdout.splitlines()
 
     def say(self, text):
         self.said.append(text)
@@ -536,6 +538,23 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(self.refs("x")["refs/heads/not-pushed"], lost)
                 self.assertIn("eli-x.bundle is damaged", self.setup_script("x"))  # a repo that is there is left as it is
 
+    def test_a_cut_bundle_is_never_taken_for_a_repo_that_is_there(self):
+        self.new_repo("github")
+        self.new_repo("a")
+        self.backup("a")
+        self.setup_script("x")  # it has all but the branch below
+        self.commit("a", "rescued")
+        good = self.folder / self.backup("a")[0]
+        whole = good.read_bytes()
+        end = whole.index(b"PACK")
+        cut = self.folder / "eli-x.bundle"
+        for size in sorted({*range(20, end + 14, 9), end - 1, end, len(whole) - 1}):
+            with self.subTest(size, end=end):
+                cut.write_bytes(whole[:size])
+                said = self.setup_script("x")
+                self.assertRegex(said, "eli-x.bundle (is damaged|could not be read into the repo)")
+                self.assertIn(f"refs/remotes/bundle/{good.stem}/rescued", self.refs("x"))
+
     def test_a_bundle_that_cannot_be_read_is_named_and_the_next_one_tried(self):
         self.new_repo("a")
         self.backup("a")
@@ -580,7 +599,7 @@ class BundleTests(unittest.TestCase):
             self.setup_script("x")
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), "")
         (self.repo("x") / ".git").mkdir()  # as a clone that was killed may leave it
-        self.assertIn("not every branch came out", self.setup_script("x"))
+        self.assertIn("could not be read into the repo", self.setup_script("x"))
         self.assertEqual(self.run_git("-C", str(outer), "for-each-ref"), "")
         remove(self.repo("x"))
         self.repo("x").mkdir()  # an empty one is fine

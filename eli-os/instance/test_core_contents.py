@@ -454,7 +454,7 @@ class CoreContentsTests(unittest.TestCase):
         self.run_tool("snapshot")
         for folder, name in told:
             made = self.names(folder)
-            self.assertEqual(len(made), 3 if folder == "sums" else 1)
+            self.assertEqual(len(made), 4 if folder == "sums" else 1)
             parts = {"<ts>": "[0-9]{8}T[0-9]{6}Z", "<date>": "[0-9_]{10}", "<time>": "[0-9]{6}Z", "<host>": f"(box|{ME})",
                      "<database>": "eli_memory", "<log>": "telemetry", "<file>": ".+"}
             for n in made:

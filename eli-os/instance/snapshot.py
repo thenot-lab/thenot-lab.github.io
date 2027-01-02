@@ -497,6 +497,8 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
                 if kept.exists():
                     raise RepoNotSaved(f"there is a {kept.name} already. Run this again")
                 atomic_publish(bundle, kept)
+                with contextlib.suppress(FileNotFoundError):  # it had no sum, or a run stopped here before
+                    os.replace(sum_file(core, bundle.name), sum_file(core, kept.name))
                 print(f"warn: {bundle.name} holds commits that {repo} doesn't have, or can't be read, so it "
                       f"was kept as {kept.name}", file=sys.stderr)
         # both fingerprints first, so that one of them fits whenever this is stopped. One that didn't fit isn't kept
@@ -505,7 +507,7 @@ def snapshot_repo(core, runtime, repo, with_stash=False):
         with part_file(runtime) as both:
             Path(both).write_text(new + old, encoding="utf-8")
             atomic_publish(both, mark)
-        atomic_publish(tmp, bundle)
+        publish_with_sum(core, tmp, bundle)
         atomic_publish(new_mark, mark)
     return bundle.name
 
@@ -516,7 +518,14 @@ def bundles(core, runtime):
     mine, same_host = f"eli-{machine(runtime)}.bundle", (f"eli-{host()}_", f"eli-{host()}.")
     found = [p for p in (core / "repo").iterdir() if re.fullmatch(BUNDLE_NAME, p.name) and p.is_file()]
     return sorted(found, reverse=True, key=lambda p: (
-        p.name == mine, p.name.startswith(same_host), p.stat().st_mtime, p.name))
+        p.name == mine, p.name.startswith(same_host), made_at(p), p.name))
+
+
+def made_at(file):
+    try:
+        return file.stat().st_mtime
+    except OSError:  # it went away just now
+        return 0
 
 
 def fingerprints(mark):
@@ -529,14 +538,15 @@ def fingerprints(mark):
 
 
 def bundle_damage(bundle):
-    """Why a bundle isn't whole, or None. It needs no sum and no git, so a new machine can tell too: a bundle
-    is a list of branches in text, and then a pack, which ends in a checksum of its own."""
+    """Why a bundle isn't whole, or None. It needs no sum and no git, so it works for an older backup too: a
+    bundle is a list of branches in text, and then a pack, which ends in a checksum of its own. A letter
+    changed in that list is seen only by the sum in sums/."""
     cut = "the list of branches at its start is cut short or damaged"
     with open(bundle, "rb") as f:
         if not re.fullmatch(rb"# v[23] git bundle\n", f.readline(100)):
             return "it doesn't start as a bundle does"
         kind, branches = "sha1", 0
-        while (line := f.readline(70_000)) != b"\n":
+        while (line := f.readline(10_000_000)) != b"\n":  # a commit that it needs is there with its subject
             if line == b"@object-format=sha256\n":
                 kind = "sha256"
             elif not re.fullmatch(rb"@.+\n|-?[0-9a-f]{40,64}( .*)?\n", line):
@@ -552,44 +562,58 @@ def bundle_damage(bundle):
         return None if left == 0 and f.read() == made.digest() else "its content doesn't fit the checksum at its end"
 
 
+def bundle_problem(core, bundle):
+    """Why a bundle isn't what was saved, or None."""
+    try:
+        return damage(core, bundle) or bundle_damage(bundle)
+    except OSError as e:
+        return f"it can't be read: {e.strerror}"
+
+
 def check_bundle(core, runtime):
     """What `restore` says of the first bundle, and why it can't be used, or None. bootstrap.ps1 compares it
     with its fingerprint too, before it uses one."""
-    found = bundles(core, runtime)
+    try:
+        found = bundles(core, runtime)
+    except OSError as e:  # the databases can still be restored, here and below
+        return f"not checked: {e}", f"the bundles can't be listed: {e}"
     if not found:
         try:
             named = json.loads((core / "instance.json").read_text(encoding="utf-8-sig"))["last_snapshot"]["bundle"]
         except (OSError, ValueError, KeyError, TypeError):
             named = None
-        return "there is none", f"{named}: the last complete snapshot made this bundle, and it isn't here. {LET_IT_SYNC}" if named else None
+        return "there is none", named and (f"{named}: the last complete snapshot made this bundle, and it isn't here. "
+                                           "It may not have synced yet")
     bundle = found[0]
     mark = runtime / f"{bundle.name}.sha256"
+    made = fingerprints(mark)
     try:
-        made, digest = fingerprints(mark), file_hash(bundle)
-        why = None if digest in (made or []) else bundle_damage(bundle)
-    except OSError as e:  # the databases can still be restored
+        digest = file_hash(bundle)
+    except OSError as e:
         return f"not checked: {e}", f"{bundle.name}: it can't be read: {e.strerror}. {LET_IT_SYNC}"
+    why = None
     if digest in (made or []):
         said = f"checked: it fits the fingerprint at {mark}"
-    elif why:
-        said = f"DAMAGED: {why}"
-        good = next((p.name for p in found[1:] if not unreadable_or(bundle_damage, p)), "none")
-        why = f"the repo's bundle is damaged: {why}. {LET_IT_SYNC} The next good one: {good}"
+    elif broken := bundle_problem(core, bundle):
+        said = f"DAMAGED: {broken}"
+        good = next((p.name for p in found[1:] if fits(p, runtime) and not bundle_problem(core, p)), "none")
+        why = f"the repo's bundle is damaged: {broken}. {LET_IT_SYNC} The next good one: {good}"
     elif made is None:
         said = (f"not checked: there is no fingerprint that can be read at {mark}. Compare the SHA-256 with "
                 f"the one in {mark.name} on the machine that made the bundle")
     else:
-        why = (f"CHANGED: it doesn't fit the fingerprint at {mark}. Don't run code from it unless its "
-               f"SHA-256 is the one in {mark.name} on the machine that made the bundle")
-        said = why
+        said = why = (f"CHANGED: it doesn't fit the fingerprint at {mark}. Don't run code from it unless its "
+                      f"SHA-256 is the one in {mark.name} on the machine that made the bundle. That machine may "
+                      "have saved since this fingerprint was copied from it")
     return f"{bundle.name}, SHA-256 {digest}: {said}", why and f"{bundle.name}: {why}"
 
 
-def unreadable_or(check, file):
-    try:
-        return check(file)
-    except OSError as e:
-        return f"it can't be read: {e.strerror}"
+def fits(bundle, runtime):
+    """False for a bundle that bootstrap.ps1 would refuse, because its fingerprint here is another one."""
+    made = fingerprints(runtime / f"{bundle.name}.sha256")
+    with contextlib.suppress(OSError):
+        return made is None or file_hash(bundle) in made
+    return False
 
 
 def restore_state(core, runtime, force=False, source=None):
@@ -839,6 +863,9 @@ def status(core, runtime):
         with part_file(runtime) as tmp:
             return copy_problem(core, p, tmp)
     saved = [*sorted((core / "state").glob("state-*.db")), *sorted((core / "telemetry").glob("telemetry-*.jsonl"))]
+    others, bad_bundle = [], check_bundle(core, runtime)[1]
+    with contextlib.suppress(OSError):  # then the line above has said so
+        others = bundles(core, runtime)
     return {
         "core": str(core),
         "runtime": str(runtime),
@@ -848,10 +875,10 @@ def status(core, runtime):
         "handoffs": listing(core / "handoffs", "*.md"),
         "runtime_dbs": listing(runtime, "*.db"),
         "damaged": [*(f"{p.name}: {why}. {LET_IT_SYNC}" for p in saved if (why := problem(p))),
-                    *(f"{p.name}: {why}. {LET_IT_SYNC}" for p in bundles(core, runtime)
-                      if (why := unreadable_or(bundle_damage, p))),
+                    *([bad_bundle] if bad_bundle else []),
+                    *(f"{p.name}: {why}. {LET_IT_SYNC}" for p in others[1:] if (why := bundle_problem(core, p))),
                     *manifest_problem(core)],
-        "not_checked": [p.name for p in saved if not read_sum(core, p.name)],
+        "not_checked": [p.name for p in [*saved, *others] if not read_sum(core, p.name)],
     }
 
 

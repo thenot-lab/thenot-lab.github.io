@@ -85,6 +85,12 @@ foreach ($File in $Found) {
         # A clone has one branch of its own. Bring all of them, or the next snapshots would lose them.
         git -C $RepoDir fetch --no-prune --update-head-ok $Bundle "refs/heads/*:refs/heads/*" "refs/remotes/*:$Beside/*"
     } else {
+        # A fetch reads nothing of a bundle whose commits are all here, so one that is cut short would pass.
+        $Heads = @(git -C $RepoDir bundle unbundle $Bundle)
+        if ($LASTEXITCODE) {
+            Write-Warning "$($File.Name) could not be read into the repo, see git's message above. It may be cut short. The next one is tried."
+            continue
+        }
         git -C $RepoDir fetch --no-prune $Bundle "refs/remotes/origin/*:$Beside/origin/*"
         if ($LASTEXITCODE) {
             Write-Warning "not every branch that $($File.Name) has from GitHub came out, see git's message above. One that was rewritten there since an earlier run stays as it was here, and nothing needs to be done."
